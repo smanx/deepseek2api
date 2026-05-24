@@ -33,23 +33,57 @@ const OUTPUT_INTEGRITY_GUARD = {
   text: '输出完整性保护：如果上游上下文、工具输出或解析文本包含乱码、损坏、部分解析、重复或其他格式错误的片段，请勿模仿或回显它们；仅为用户输出正确的内容。'
 };
 
-// 对话格式标记配置
-const CHAT_FORMAT = {
-  // 系统消息标记
-  SYSTEM_PREFIX: '\n注意：',
-  SYSTEM_SUFFIX: '',
-  
-  // 用户消息标记
-  USER_PREFIX: '\n你：',
-  USER_SUFFIX: '',
-  
-  // 助手消息标记
-  ASSISTANT_PREFIX: '\n我：',
-  ASSISTANT_SUFFIX: '',
-  
-  // 响应等待标记（最后引导助手回答）
-  RESPONSE_PROMPT: '\n我：',
-};
+// ========================================
+// 对话格式标记预设方案
+// ========================================
+// 选择要使用的方案：0-自然对话, 1-方括号, 2-竖线分隔, 3-英语风格
+const USE_CHAT_FORMAT = 0;
+
+const CHAT_FORMAT_PRESETS = [
+  // 方案0：自然对话风格（推荐，最隐蔽）
+  {
+    SYSTEM_PREFIX: '\n注意：',
+    SYSTEM_SUFFIX: '',
+    USER_PREFIX: '\n你：',
+    USER_SUFFIX: '',
+    ASSISTANT_PREFIX: '\n我：',
+    ASSISTANT_SUFFIX: '',
+    RESPONSE_PROMPT: '\n我：',
+  },
+  // 方案1：方括号风格
+  {
+    SYSTEM_PREFIX: '\n【系统】',
+    SYSTEM_SUFFIX: '',
+    USER_PREFIX: '\n【用户】',
+    USER_SUFFIX: '',
+    ASSISTANT_PREFIX: '\n【AI】',
+    ASSISTANT_SUFFIX: '',
+    RESPONSE_PROMPT: '\n【AI】',
+  },
+  // 方案2：竖线分隔风格
+  {
+    SYSTEM_PREFIX: '\n>>> 系统：',
+    SYSTEM_SUFFIX: '',
+    USER_PREFIX: '\n>>> 用户：',
+    USER_SUFFIX: '',
+    ASSISTANT_PREFIX: '\n>>> 助手：',
+    ASSISTANT_SUFFIX: '',
+    RESPONSE_PROMPT: '\n>>> 助手：',
+  },
+  // 方案3：英语风格
+  {
+    SYSTEM_PREFIX: '\nSystem: ',
+    SYSTEM_SUFFIX: '',
+    USER_PREFIX: '\nUser: ',
+    USER_SUFFIX: '',
+    ASSISTANT_PREFIX: '\nAssistant: ',
+    ASSISTANT_SUFFIX: '',
+    RESPONSE_PROMPT: '\nAssistant: ',
+  },
+];
+
+// 应用选中的格式
+const CHAT_FORMAT = CHAT_FORMAT_PRESETS[USE_CHAT_FORMAT];
 // ========================================
 
 // 导入正确的POW WASM实现
