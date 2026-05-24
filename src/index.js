@@ -24,6 +24,34 @@ const logger = {
   log: (...args) => LOG_LEVEL >= LOG_LEVELS.INFO && console.log(...args)
 };
 
+// ========================================
+// 配置区域（方便修改）
+// ========================================
+// 输出完整性保护提示词
+const OUTPUT_INTEGRITY_GUARD = {
+  role: 'system',
+  text: '输出完整性保护：如果上游上下文、工具输出或解析文本包含乱码、损坏、部分解析、重复或其他格式错误的片段，请勿模仿或回显它们；仅为用户输出正确的内容。'
+};
+
+// 对话格式标记配置
+const CHAT_FORMAT = {
+  // 系统消息标记
+  SYSTEM_PREFIX: '\n注意：',
+  SYSTEM_SUFFIX: '',
+  
+  // 用户消息标记
+  USER_PREFIX: '\n你：',
+  USER_SUFFIX: '',
+  
+  // 助手消息标记
+  ASSISTANT_PREFIX: '\n我：',
+  ASSISTANT_SUFFIX: '',
+  
+  // 响应等待标记（最后引导助手回答）
+  RESPONSE_PROMPT: '\n我：',
+};
+// ========================================
+
 // 导入正确的POW WASM实现
 const { getPowResponse, loadPowWasm } = require('./pow_wasm.js');
 
@@ -195,32 +223,43 @@ function messagesPrepare(messages) {
 
   if (!processed.length) return '';
 
+  // 检查是否已经有输出完整性保护提示词
+  const hasOutputIntegrityGuard = processed.some(m => 
+    m.role === OUTPUT_INTEGRITY_GUARD.role && m.text === OUTPUT_INTEGRITY_GUARD.text
+  );
+
+  // 如果没有，添加到最前面
+  let fullMessages = processed;
+  if (!hasOutputIntegrityGuard) {
+    fullMessages = [OUTPUT_INTEGRITY_GUARD, ...processed];
+  }
+
   // 合并相邻的同角色消息
-  const merged = [processed[0]];
-  for (let i = 1; i < processed.length; i++) {
-    if (processed[i].role === merged[merged.length - 1].role) {
-      merged[merged.length - 1].text += '\n\n' + processed[i].text;
+  const merged = [fullMessages[0]];
+  for (let i = 1; i < fullMessages.length; i++) {
+    if (fullMessages[i].role === merged[merged.length - 1].role) {
+      merged[merged.length - 1].text += '\n\n' + fullMessages[i].text;
     } else {
-      merged.push(processed[i]);
+      merged.push(fullMessages[i]);
     }
   }
 
-  // 格式化为 DeepSeek 格式
+  // 格式化为自然对话格式（更隐蔽）
   const parts = [];
-  parts.push('<|begin▁of▁sentence|>');
+  parts.push('');
   
   let lastRole = '';
   for (const { role, text } of merged) {
     lastRole = role;
     if (role === 'assistant') {
-      parts.push(`<|Assistant|>${text}<|end▁of▁sentence|>`);
+      parts.push(`${CHAT_FORMAT.ASSISTANT_PREFIX}${text}${CHAT_FORMAT.ASSISTANT_SUFFIX}`);
     } else if (role === 'system') {
       const trimmedText = text.trim();
       if (trimmedText) {
-        parts.push(`<|System|>${trimmedText}<|end▁of▁instructions|>`);
+        parts.push(`${CHAT_FORMAT.SYSTEM_PREFIX}${trimmedText}${CHAT_FORMAT.SYSTEM_SUFFIX}`);
       }
     } else if (role === 'user') {
-      parts.push(`<|User|>${text}`);
+      parts.push(`${CHAT_FORMAT.USER_PREFIX}${text}${CHAT_FORMAT.USER_SUFFIX}`);
     } else {
       const trimmedText = text.trim();
       if (trimmedText) {
@@ -230,10 +269,10 @@ function messagesPrepare(messages) {
   }
 
   if (lastRole !== 'assistant') {
-    parts.push('<|Assistant|>');
+    parts.push(CHAT_FORMAT.RESPONSE_PROMPT);
   }
 
-  return parts.join('').replace(/!\[(.*?)\]\((.*?)\)/g, '[$1]($2)');
+  return parts.join('').trim().replace(/!\[(.*?)\]\((.*?)\)/g, '[$1]($2)');
 }
 
 let accounts = [];
