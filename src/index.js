@@ -175,70 +175,178 @@ function authenticateApiKey(req, res, next) {
   next();
 }
 
-// 模型类型配置
-let modelTypes = ['default', 'expert'];
+// 模型后缀配置
+const MODEL_SUFFIX_NONE = '';
+const MODEL_SUFFIX_SEARCH = '-search';
+const MODEL_SUFFIX_THINKING = '-thinking';
+const MODEL_SUFFIX_THINKING_SEARCH = '-thinking-search';
+
+// 默认的基础模型到 DeepSeek 模型 ID 的映射
+const DEFAULT_BASE_MODEL_TO_DEEPSEEK_ID = {
+  'default': ['deepseek-v4-flash'],
+  'expert': ['deepseek-v4-pro']
+};
+
+// 运行时配置
 let modelMapping = {};
 
+// 加载模型映射配置
 function loadModelConfig() {
-  // 加载 model_types 配置
-  const modelTypesStr = process.env.DEEPSEEK_MODEL_TYPES;
-  if (modelTypesStr) {
-    try {
-      modelTypes = JSON.parse(modelTypesStr);
-    } catch (e) {
-      modelTypes = modelTypesStr.split(',').map(t => t.trim());
-    }
-  }
-
-  // 加载 model_mapping 配置（只有配置了环境变量才映射）
   const modelMappingStr = process.env.DEEPSEEK_MODEL_MAPPING;
   if (modelMappingStr) {
     try {
-      modelMapping = JSON.parse(modelMappingStr);
+      const parsed = JSON.parse(modelMappingStr);
+      modelMapping = {};
+      
+      for (const [baseType, mappingValue] of Object.entries(parsed)) {
+        if (Array.isArray(mappingValue)) {
+          // 数组格式
+          modelMapping[baseType] = mappingValue.filter(v => v && typeof v === 'string');
+        } else if (typeof mappingValue === 'string') {
+          if (mappingValue.includes(',')) {
+            // 逗号分隔格式
+            modelMapping[baseType] = mappingValue.split(',').map(v => v.trim()).filter(v => v);
+          } else {
+            // 单个映射
+            modelMapping[baseType] = [mappingValue.trim()];
+          }
+        } else {
+          modelMapping[baseType] = [];
+        }
+      }
+      
+      logger.info('模型映射配置已加载:', JSON.stringify(modelMapping));
     } catch (e) {
       logger.error('DEEPSEEK_MODEL_MAPPING 解析失败:', e.message);
+      modelMapping = DEFAULT_BASE_MODEL_TO_DEEPSEEK_ID;
     }
+  } else {
+    modelMapping = DEFAULT_BASE_MODEL_TO_DEEPSEEK_ID;
+    logger.info('使用默认模型映射:', JSON.stringify(modelMapping));
   }
-
-  logger.info('模型类型:', modelTypes);
-  logger.debug('模型映射:', JSON.stringify(modelMapping));
 }
 
-function getModelId(modelType) {
-  const mapping = modelMapping[modelType];
-  if (!mapping) {
-    return modelType;
-  }
-  // 支持数组格式
-  if (Array.isArray(mapping)) {
-    return mapping[Math.floor(Math.random() * mapping.length)];
-  }
-  // 支持逗号分隔的字符串格式
-  if (typeof mapping === 'string' && mapping.includes(',')) {
-    const ids = mapping.split(',').map(id => id.trim());
-    return ids[Math.floor(Math.random() * ids.length)];
-  }
-  return mapping;
+// 生成单个模型的所有后缀变体
+function generateModelVariants(baseModelId) {
+  return [
+    baseModelId,                                              // 无后缀
+    baseModelId + MODEL_SUFFIX_SEARCH,                        // -search
+    baseModelId + MODEL_SUFFIX_THINKING,                      // -thinking
+    baseModelId + MODEL_SUFFIX_THINKING_SEARCH                // -thinking-search
+  ];
 }
 
-function getModelTypeFromRequest(model) {
-  // 检查是否是映射后的 model id
-  for (const [type, ids] of Object.entries(modelMapping)) {
-    // 支持数组格式
-    if (Array.isArray(ids)) {
-      if (ids.includes(model)) {
-        return type;
-      }
-    } else if (typeof ids === 'string') {
-      // 支持逗号分隔的字符串格式
-      const idList = ids.split(',').map(id => id.trim());
-      if (idList.includes(model)) {
-        return type;
+// 获取所有可用的模型列表（包括所有后缀变体）
+function getAvailableModels() {
+  const models = [];
+  
+  for (const [baseType, baseModelIds] of Object.entries(modelMapping)) {
+    for (const baseModelId of baseModelIds) {
+      // 为每个基础模型生成四个变体
+      const variants = generateModelVariants(baseModelId);
+      models.push(...variants);
+    }
+  }
+  
+  return models;
+}
+
+// 解析模型参数，返回基础模型和后缀
+function parseModelWithSuffix(model) {
+  if (!model) {
+    // 返回第一个可用的基础模型
+    const firstType = Object.keys(modelMapping)[0];
+    const firstModel = modelMapping[firstType]?.[0];
+    return { 
+      baseType: firstType, 
+      baseModelId: firstModel || 'deepseek-v4-flash',
+      suffix: MODEL_SUFFIX_NONE, 
+      thinking: false, 
+      search: false 
+    };
+  }
+  
+  model = model.trim().toLowerCase();
+  
+  // 检查后缀顺序（从长到短，避免部分匹配）
+  const suffixes = [
+    { suffix: MODEL_SUFFIX_THINKING_SEARCH, thinking: true, search: true },
+    { suffix: MODEL_SUFFIX_SEARCH, thinking: false, search: true },
+    { suffix: MODEL_SUFFIX_THINKING, thinking: true, search: false }
+  ];
+  
+  for (const { suffix, thinking, search } of suffixes) {
+    if (model.endsWith(suffix)) {
+      const candidateBaseModel = model.slice(0, model.length - suffix.length);
+      
+      // 在映射中查找这个基础模型
+      for (const [baseType, baseModelIds] of Object.entries(modelMapping)) {
+        if (baseModelIds.includes(candidateBaseModel)) {
+          return { 
+            baseType, 
+            baseModelId: candidateBaseModel,
+            suffix, 
+            thinking, 
+            search 
+          };
+        }
       }
     }
   }
-  // 如果没有映射，直接使用 model 作为 model_type
-  return model;
+  
+  // 无后缀的情况，检查是否是有效的基础模型
+  for (const [baseType, baseModelIds] of Object.entries(modelMapping)) {
+    if (baseModelIds.includes(model)) {
+      return { 
+        baseType, 
+        baseModelId: model,
+        suffix: MODEL_SUFFIX_NONE, 
+        thinking: false, 
+        search: false 
+      };
+    }
+  }
+  
+  // 默认返回第一个可用的基础模型
+  const firstType = Object.keys(modelMapping)[0];
+  const firstModel = modelMapping[firstType]?.[0];
+  return { 
+    baseType: firstType, 
+    baseModelId: firstModel || 'deepseek-v4-flash',
+    suffix: MODEL_SUFFIX_NONE, 
+    thinking: false, 
+    search: false 
+  };
+}
+
+// 获取 DeepSeek 模型 ID（带后缀）
+function getDeepSeekModelId(baseModelId, thinking, search) {
+  if (!baseModelId) {
+    baseModelId = 'deepseek-v4-flash';
+  }
+  
+  let suffix = MODEL_SUFFIX_NONE;
+  if (thinking && search) {
+    suffix = MODEL_SUFFIX_THINKING_SEARCH;
+  } else if (thinking) {
+    suffix = MODEL_SUFFIX_THINKING;
+  } else if (search) {
+    suffix = MODEL_SUFFIX_SEARCH;
+  }
+  
+  return baseModelId + suffix;
+}
+
+// 获取用于显示的模型 ID
+function getDisplayModelId(model) {
+  const { baseModelId, thinking, search } = parseModelWithSuffix(model);
+  return getDeepSeekModelId(baseModelId, thinking, search);
+}
+
+// 获取用于 API 请求的 model_type
+function getModelType(model) {
+  const { baseType } = parseModelWithSuffix(model);
+  return baseType;
 }
 
 // 多轮对话：将消息历史格式化为 prompt
@@ -1146,16 +1254,22 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
     });
   }
 
-  // 解析思考模式参数
+  // 优先从模型后缀解析 thinking 和 search 设置
+  const { baseModelId, baseType, thinking: thinkingFromSuffix, search: searchFromSuffix } = parseModelWithSuffix(model);
+  
+  // 解析请求参数中的思考模式参数
   // thinking 参数格式: {"type": "enabled"} 或 {"type": "disabled"}
   // reasoning_effort 参数: low/medium/high/max
-  let thinkingEnabled = extraParams.thinking_enabled || false;
+  let thinkingEnabled = thinkingFromSuffix;
   
+  // 请求参数可以覆盖后缀设置
+  if (extraParams.thinking_enabled !== undefined) {
+    thinkingEnabled = !!extraParams.thinking_enabled;
+  }
   // 支持 thinking.type 参数
   if (thinking && typeof thinking === 'object') {
     thinkingEnabled = thinking.type === 'enabled';
   }
-  
   // 支持 reasoning_effort 参数（如果有设置，则启用思考模式）
   if (reasoning_effort) {
     thinkingEnabled = true;
@@ -1163,11 +1277,15 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
   
   const includeReasoning = thinkingEnabled;
 
-  // 解析搜索模式参数
+  // 解析搜索模式参数（优先使用后缀设置）
   // web_search_options: OpenAI Chat Completions API 的搜索选项
   // tools: [{"type": "web_search"}] - OpenAI Responses API 的搜索工具
-  let searchEnabled = extraParams.search_enabled !== false;
+  let searchEnabled = searchFromSuffix;
   
+  // 请求参数可以覆盖后缀设置
+  if (extraParams.search_enabled !== undefined) {
+    searchEnabled = !!extraParams.search_enabled;
+  }
   // 支持 web_search_options 参数
   if (web_search_options !== undefined) {
     searchEnabled = true;
@@ -1183,10 +1301,10 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
     }
   }
 
-  // 获取 model_type（从 model 参数解析）
-  const modelType = getModelTypeFromRequest(model);
-  // 获取显示用的 model id
-  const displayModelId = getModelId(modelType);
+  // 获取 model_type（基础模型类型）
+  const modelType = baseType;
+  // 获取显示用的 DeepSeek 模型 ID（带后缀）
+  const displayModelId = getDeepSeekModelId(baseModelId, thinkingEnabled, searchEnabled);
 
   // 获取认证
   const { authData, error } = await ensureAuth();
@@ -1516,51 +1634,39 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
 
 app.get('/v1/models', authenticateApiKey, (req, res) => {
   const models = [];
+  const availableModels = getAvailableModels();
   
-  for (const type of modelTypes) {
-    const mapping = modelMapping[type];
-    if (!mapping) {
-      // 没有映射，直接使用 type 作为 id
-      models.push({
-        id: type,
-        object: 'model',
-        created: 1677610602,
-        owned_by: 'deepseek',
-        description: `DeepSeek ${type} model`
-      });
-    } else if (Array.isArray(mapping)) {
-      // 数组格式，显示所有映射
-      for (const id of mapping) {
-        models.push({
-          id: id,
-          object: 'model',
-          created: 1677610602,
-          owned_by: 'deepseek',
-          description: `DeepSeek ${type} model`
-        });
-      }
-    } else if (typeof mapping === 'string' && mapping.includes(',')) {
-      // 逗号分隔格式，显示所有映射
-      const ids = mapping.split(',').map(id => id.trim());
-      for (const id of ids) {
-        models.push({
-          id: id,
-          object: 'model',
-          created: 1677610602,
-          owned_by: 'deepseek',
-          description: `DeepSeek ${type} model`
-        });
-      }
-    } else {
-      // 单个映射
-      models.push({
-        id: mapping,
-        object: 'model',
-        created: 1677610602,
-        owned_by: 'deepseek',
-        description: `DeepSeek ${type} model`
-      });
+  // 为每个模型添加详细信息
+  for (const modelId of availableModels) {
+    const { baseModelId, baseType, thinking, search } = parseModelWithSuffix(modelId);
+    
+    // 生成友好的模型名称
+    const baseName = baseModelId.replace(/^deepseek-v4-/, '').replace(/-/g, ' ');
+    let features = [];
+    if (thinking && search) {
+      features = ['thinking', 'search'];
+    } else if (thinking) {
+      features = ['thinking'];
+    } else if (search) {
+      features = ['search'];
     }
+    
+    let description = `DeepSeek ${baseName}`;
+    if (features.length > 0) {
+      description += ` (${features.join(' + ')})`;
+    }
+    
+    models.push({
+      id: modelId,
+      object: 'model',
+      created: 1677610602,
+      owned_by: 'deepseek',
+      description: description,
+      base_type: baseType,
+      base_model_id: baseModelId,
+      thinking: thinking,
+      search: search
+    });
   }
   
   res.json({
@@ -1828,6 +1934,8 @@ async function startServer() {
   loadModelConfig();
   loadApiKeys();
   await loadAccounts();
+  
+  logger.info('可用模型:', getAvailableModels());
   
   // 清除旧的认证缓存，重新验证所有账号
   if (fs.existsSync(CACHE_FILE)) {
