@@ -349,6 +349,26 @@ function getModelType(model) {
   return baseType;
 }
 
+// 验证模型是否有效
+function validateModel(model) {
+  if (!model || typeof model !== 'string') {
+    return { valid: false, error: 'Model parameter is required' };
+  }
+  
+  const modelLower = model.trim().toLowerCase();
+  const availableModels = getAvailableModels();
+  const availableModelsLower = availableModels.map(m => m.toLowerCase());
+  
+  if (!availableModelsLower.includes(modelLower)) {
+    return { 
+      valid: false, 
+      error: `Invalid model '${model}'. Available models: ${availableModels.join(', ')}` 
+    };
+  }
+  
+  return { valid: true };
+}
+
 // 多轮对话：将消息历史格式化为 prompt
 function messagesPrepare(messages) {
   const processed = (messages || []).map((m) => {
@@ -1250,6 +1270,19 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
         type: 'invalid_request_error',
         param: 'messages',
         code: 'missing_messages'
+      }
+    });
+  }
+
+  // 验证模型是否有效
+  const modelValidation = validateModel(model);
+  if (!modelValidation.valid) {
+    return res.status(400).json({
+      error: {
+        message: modelValidation.error,
+        type: 'invalid_request_error',
+        param: 'model',
+        code: 'invalid_model'
       }
     });
   }
