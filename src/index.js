@@ -207,15 +207,30 @@ function messagesPrepare(messages) {
 
   // 格式化为 DeepSeek 格式
   const parts = [];
-  for (let i = 0; i < merged.length; i++) {
-    const { role, text } = merged[i];
+  parts.push('<|begin▁of▁sentence|>');
+  
+  let lastRole = '';
+  for (const { role, text } of merged) {
+    lastRole = role;
     if (role === 'assistant') {
-      parts.push(`<｜Assistant｜>${text}<｜end▁of▁sentence｜>`);
-    } else if (role === 'user' || role === 'system') {
-      parts.push(i > 0 ? `<｜User｜>${text}` : text);
+      parts.push(`<|Assistant|>${text}<|end▁of▁sentence|>`);
+    } else if (role === 'system') {
+      const trimmedText = text.trim();
+      if (trimmedText) {
+        parts.push(`<|System|>${trimmedText}<|end▁of▁instructions|>`);
+      }
+    } else if (role === 'user') {
+      parts.push(`<|User|>${text}`);
     } else {
-      parts.push(text);
+      const trimmedText = text.trim();
+      if (trimmedText) {
+        parts.push(trimmedText);
+      }
     }
+  }
+
+  if (lastRole !== 'assistant') {
+    parts.push('<|Assistant|>');
   }
 
   return parts.join('').replace(/!\[(.*?)\]\((.*?)\)/g, '[$1]($2)');
