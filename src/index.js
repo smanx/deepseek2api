@@ -416,34 +416,65 @@ function parseJSONToolCalls(text) {
 
 function parseFunctionCallToolCalls(text) {
   const toolCalls = [];
-  const pattern = /@TOOL_CALL\s+\[([^\]]+)\]\s*\{([^}]*)\}/g;
+  const pattern = /@TOOL_CALL\s+\[([^\]]+)\]\s*\{/g;
   
   let match;
   while ((match = pattern.exec(text)) !== null) {
     const name = match[1].trim();
-    const paramsStr = match[2].trim();
+    const startIndex = match.index + match[0].length - 1;
     
-    const params = {};
-    if (paramsStr) {
-      const paramPattern = /"([^"]+)"\s*:\s*(?: "([^"]*)" | (\d+(?:\.\d+)?) | (true|false) | (null) )/g;
-      let paramMatch;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    let endIndex = -1;
+    
+    for (let i = startIndex; i < text.length; i++) {
+      const char = text[i];
       
-      while ((paramMatch = paramPattern.exec(paramsStr)) !== null) {
-        const paramName = paramMatch[1];
-        const stringValue = paramMatch[2];
-        const numberValue = paramMatch[3];
-        const boolValue = paramMatch[4];
-        const nullValue = paramMatch[5];
-        
-        if (stringValue !== undefined) {
-          params[paramName] = stringValue;
-        } else if (numberValue !== undefined) {
-          params[paramName] = parseFloat(numberValue);
-        } else if (boolValue !== undefined) {
-          params[paramName] = boolValue === 'true';
-        } else if (nullValue !== undefined) {
-          params[paramName] = null;
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      
+      if (char === '\\' && inString) {
+        escape = true;
+        continue;
+      }
+      
+      if (char === '"') {
+        inString = !inString;
+        continue;
+      }
+      
+      if (inString) {
+        continue;
+      }
+      
+      if (char === '{') {
+        depth++;
+      } else if (char === '}') {
+        depth--;
+        if (depth === 0) {
+          endIndex = i;
+          break;
         }
+      }
+    }
+    
+    if (endIndex === -1) {
+      logger.debug(`函数声明工具调用解析失败：未找到匹配的结束括号`);
+      continue;
+    }
+    
+    const paramsStr = text.substring(startIndex, endIndex + 1);
+    
+    let params = {};
+    if (paramsStr.trim()) {
+      try {
+        params = JSON.parse(paramsStr);
+      } catch (e) {
+        logger.debug(`函数声明工具调用参数JSON解析失败: ${e.message}`);
+        logger.debug(`尝试解析的JSON: ${paramsStr}`);
       }
     }
     
@@ -1433,14 +1464,14 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
   let toolCallStartPattern = '';
   
   const toolCallBlockType = {
-    1: 'xml',  // DSML格式
-    2: 'xml',  // 简化XML格式
-    3: 'json' // JSON格式
+    1: 'xml',  // 简化XML格式
+    2: 'json',  // JSON格式
+    3: 'function',  // 函数声明格式
+    4: 'dsml'  // DSML格式
   };
   
   const xmlPatterns = {
-    1: { start: '<|tool_results>', end: '</|tool_results|>' },
-    2: { start: '<tool_results>', end: '</tool_results>' }
+    1: { start: '<tool_calls>', end: '</tool_calls>' }
   };
 
   const reader = response.body.getReader();
@@ -1778,6 +1809,91 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
                               continue;
                             }
                           }
+                          continue;
+                        }
+                      } else if (blockType === 'function') {
+                        toolCallBuffer += content;
+                        
+                        if (!inToolCallBlock) {
+                          const startIdx = toolCallBuffer.indexOf('@TOOL_CALL');
+                          if (startIdx !== -1) {
+                            inToolCallBlock = true;
+                            toolCallStartPattern = '@TOOL_CALL';
+                            if (startIdx > 0) {
+                              accumulatedText += toolCallBuffer.substring(0, startIdx);
+                            }
+                            toolCallBuffer = toolCallBuffer.substring(startIdx);
+                            logger.debug('[工具调用检测] 检测到函数声明工具调用块开始，缓冲:', toolCallBuffer.substring(0, Math.min(100, toolCallBuffer.length)));
+                          }
+                        }
+                        
+                        if (inToolCallBlock) {
+                          const endMatch = toolCallBuffer.match(/@TOOL_CALL\s+\[([^\]]+)\]\s*\{([^}]*)\}/);
+                          if (endMatch) {
+                            inToolCallBlock = false;
+                            const blockContent = endMatch[0];
+                            const endIndex = toolCallBuffer.indexOf(blockContent) + blockContent.length;
+                            toolCallBuffer = toolCallBuffer.substring(endIndex);
+                            if (toolCallBuffer) {
+                              accumulatedText += toolCallBuffer;
+                              toolCallBuffer = '';
+                            }
+                            toolCallsDetected.push(blockContent);
+                            logger.debug('[工具调用检测] 检测到完整函数声明工具调用块');
+                            logger.debug('[工具调用检测] 函数声明工具调用块内容:', blockContent);
+                            continue;
+                          }
+                          
+                          if (toolCallBuffer.length > 5000) {
+                            logger.debug('[工具调用检测] 函数声明工具调用块过长，尝试强制解析...');
+                            const endMatch = toolCallBuffer.match(/@TOOL_CALL\s+\[([^\]]+)\]\s*\{([^}]*)\}/);
+                            if (endMatch) {
+                              inToolCallBlock = false;
+                              const blockContent = endMatch[0];
+                              const endIndex = toolCallBuffer.indexOf(blockContent) + blockContent.length;
+                              toolCallBuffer = toolCallBuffer.substring(endIndex);
+                              if (toolCallBuffer) {
+                                accumulatedText += toolCallBuffer;
+                                toolCallBuffer = '';
+                              }
+                              toolCallsDetected.push(blockContent);
+                              logger.debug('[工具调用检测] 强制解析函数声明工具调用块');
+                              continue;
+                            }
+                          }
+                          continue;
+                        }
+                      } else if (blockType === 'dsml') {
+                        toolCallBuffer += content;
+                        
+                        const dsmlStartPattern = '<|DSML|tool_calls>';
+                        const dsmlEndPattern = '</|DSML|tool_calls>';
+                        
+                        if (!inToolCallBlock) {
+                          const startIdx = toolCallBuffer.indexOf(dsmlStartPattern);
+                          if (startIdx !== -1) {
+                            inToolCallBlock = true;
+                            toolCallStartPattern = dsmlStartPattern;
+                            if (startIdx > 0) {
+                              accumulatedText += toolCallBuffer.substring(0, startIdx);
+                            }
+                            toolCallBuffer = toolCallBuffer.substring(startIdx);
+                            logger.debug('[工具调用检测] 检测到DSML工具调用块开始');
+                          }
+                        }
+                        
+                        if (inToolCallBlock && toolCallBuffer.includes(dsmlEndPattern)) {
+                          inToolCallBlock = false;
+                          const idx = toolCallBuffer.indexOf(dsmlEndPattern) + dsmlEndPattern.length;
+                          const blockContent = toolCallBuffer.substring(0, idx);
+                          toolCallBuffer = '';
+                          toolCallsDetected.push(blockContent);
+                          logger.debug('[工具调用检测] 检测到DSML工具调用块结束');
+                          logger.debug('[工具调用检测] DSML工具调用块内容:', blockContent);
+                          continue;
+                        }
+                        
+                        if (inToolCallBlock) {
                           continue;
                         }
                       }
