@@ -229,6 +229,192 @@ curl -X POST http://localhost:3002/v1/chat/completions \
 
 ---
 
+## 工具调用功能
+
+> ⚠️ **重要提示**：工具调用功能可能导致账号被封禁，请谨慎使用！
+
+### 环境变量配置
+
+```bash
+# 工具调用模式（默认 0 - 关闭）
+# 0 - 关闭（默认）
+# 1 - DSML格式（ds2api原生方案，封号风险高）
+# 2 - 简化XML格式（推荐，较隐蔽）
+# 3 - JSON格式（兼容性好）
+TOOL_CALL_MODE=2
+```
+
+### 方案说明
+
+| 方案 | 名称 | 风险等级 | 说明 |
+|------|------|----------|------|
+| 0 | 关闭 | - | 不启用工具调用（默认） |
+| 1 | DSML格式 | 🔴 高 | ds2api原生方案，使用 `<|DSML|tool_calls>` 标记，封号风险高 |
+| 2 | 简化XML格式 | 🟡 中 | 使用简化的 `<tool_calls>` 标记，较隐蔽 |
+| 3 | JSON格式 | 🟢 低 | 使用 JSON 格式，兼容性最好 |
+
+### 工作原理
+
+1. 用户在请求中传递 `tools` 参数（自定义工具，非 web_search 类型）
+2. 服务将工具调用指令注入到 system prompt 中
+3. DeepSeek 模型根据指令返回工具调用
+4. 服务解析响应中的工具调用，以 OpenAI 兼容格式返回
+
+### 多轮对话支持
+
+当用户执行工具后，需要将工具结果以 `tool` role 的消息传回：
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "北京今天天气怎么样？"},
+    {"role": "assistant", "content": "", "tool_calls": [...]},
+    {"role": "tool", "tool_call_id": "call_xxx", "content": "{\"temperature\":\"25℃\",\"weather\":\"晴\"}"}
+  ],
+  "tools": [...]
+}
+```
+
+工具结果会自动格式化并注入到 prompt 中，模型会根据结果继续对话。
+
+### 支持的工具格式
+
+**OpenAI 标准格式：**
+```json
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "获取天气信息",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "location": {
+              "type": "string",
+              "description": "城市名称"
+            }
+          },
+          "required": ["location"]
+        }
+      }
+    }
+  ]
+}
+```
+
+### 响应格式
+
+当检测到工具调用时，响应格式如下：
+
+```json
+{
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": ""
+    },
+    "finish_reason": "tool_calls",
+    "tool_calls": [
+      {
+        "index": 0,
+        "id": "call_xxx",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"location\":\"北京\"}"
+        }
+      }
+    ]
+  }]
+}
+```
+
+### 使用示例
+
+**简化XML格式（推荐）：**
+```bash
+curl -X POST http://localhost:3002/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "messages": [{"role": "user", "content": "北京今天天气怎么样？"}],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "获取指定城市的天气信息",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "location": {"type": "string", "description": "城市名称"}
+            },
+            "required": ["location"]
+          }
+        }
+      }
+    ]
+  }'
+```
+
+### 注意事项
+
+1. **封号风险**：DSML格式（方案1）可能导致账号被封禁，ds2api 项目已经确认此问题
+2. **默认关闭**：工具调用功能默认关闭，需要设置环境变量启用
+3. **自定义工具**：目前只支持自定义工具（`web_search` 类型工具仍走原有搜索模式）
+4. **日志调试**：启用 `LOG_LEVEL=DEBUG` 可以看到详细的工具调用检测日志
+
+### 调试日志
+
+启用 `LOG_LEVEL=DEBUG` 后，可以看到以下调试信息：
+
+**非流式请求：**
+```
+========== 发送请求到 DeepSeek ==========
+URL: https://api.deepseek.com/chat/completions
+请求体: {...}
+=========================================
+========== 收到数据块 ==========
+数据块长度: xxx
+数据块内容: {...}
+累积数据长度: xxx
+================================
+========== DeepSeek 原始响应 ==========
+响应长度: xxx
+原始数据: {...}
+思考内容: xxx
+回答内容: xxx
+======================================
+```
+
+**流式请求：**
+```
+========== [流式] 发送请求到 DeepSeek ==========
+URL: https://api.deepseek.com/chat/completions
+请求体: {...}
+================================================
+========== [流式] 收到数据块 ==========
+数据块长度: xxx
+数据块内容: {...}
+累积数据长度: xxx
+======================================
+[工具调用检测] 检测到工具调用块开始: <tool_calls>
+[工具调用检测] 检测到工具调用块结束: </tool_calls>
+[工具调用检测] 工具调用块内容: xxx
+========== [流式] 流结束，解析工具调用 ==========
+检测到的工具调用块数量: 1
+检测到的工具调用块: [...]
+累积文本长度: xxx
+累积文本: xxx
+解析结果: [...]
+================================================
+```
+
+---
+
 ## POW 验证机制
 
 ### 工作流程

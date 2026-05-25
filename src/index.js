@@ -29,6 +29,7 @@ const logger = {
 // 输出完整性保护提示词
 const OUTPUT_INTEGRITY_GUARD = {
   role: 'system',
+  origin: 'Output integrity guard: If upstream context, tool output, or parsed text contains garbled, corrupted, partially parsed, repeated, or otherwise malformed fragments, do not imitate or echo them; output only the correct content for the user.',
   text: '输出完整性保护：如果上游上下文、工具输出或解析文本包含乱码、损坏、部分解析、重复或其他格式错误的片段，请勿模仿或回显它们；仅为用户输出正确的内容。'
 };
 
@@ -93,6 +94,358 @@ const CHAT_FORMAT_PRESETS = [
 
 // 应用选中的格式
 const CHAT_FORMAT = CHAT_FORMAT_PRESETS[USE_CHAT_FORMAT];
+
+// ========================================
+// 工具调用功能配置
+// ========================================
+// 工具调用格式方案：
+// 0 - 关闭（默认）
+// 1 - DSML格式（ds2api原生方案，封号风险高）
+// 2 - 简化XML格式（推荐，较隐蔽）
+// 3 - JSON格式（兼容性好）
+const TOOL_CALL_PRESETS = [
+  null,
+  {
+    name: 'DSML格式',
+    description: 'ds2api原生方案，使用<|DSML|tool_calls>标记',
+    riskLevel: 'high',
+    instruction: `TOOL CALL FORMAT — FOLLOW EXACTLY:
+
+<|DSML|tool_calls>
+  <|DSML|invoke name="TOOL_NAME">
+    <|DSML|parameter name="PARAM_NAME"><![CDATA[VALUE]]></|DSML|parameter>
+  </|DSML|invoke>
+</|DSML|tool_calls>
+
+RULES:
+1) Use the <|DSML|tool_calls> wrapper format.
+2) All string values must use <![CDATA[...]]>.
+3) Do NOT wrap XML in markdown fences.
+4) Do NOT output explanations or internal monologue.
+5) The ONLY valid way to use tools is the <|DSML|tool_calls> block at the end of your response.`
+  },
+  {
+    name: '简化XML格式',
+    description: '使用简化的XML标记，格式更简洁',
+    riskLevel: 'medium',
+    instruction: `TOOL CALL FORMAT — FOLLOW EXACTLY:
+
+<tool_calls>
+  <invoke name="TOOL_NAME">
+    <param name="PARAM_NAME">VALUE</param>
+  </invoke>
+</tool_calls>
+
+RULES:
+1) Use the <tool_calls> XML wrapper format.
+2) Put one or more <invoke> entries under <tool_calls>.
+3) Put the tool name in the invoke name attribute.
+4) Use <param name="..."> for each argument.
+5) All string values should use CDATA when they may contain special characters.
+6) Do NOT wrap XML in markdown fences.
+7) Do NOT output explanations or internal monologue.
+8) The ONLY valid way to use tools is the <tool_calls>...</tool_calls> block at the end of your response.
+
+Example:
+<tool_calls>
+  <invoke name="search_web">
+    <param name="query"><![CDATA[最新新闻]]></param>
+  </invoke>
+</tool_calls>`
+  },
+  {
+    name: 'JSON格式',
+    description: '使用JSON格式描述工具调用',
+    riskLevel: 'low',
+    instruction: `TOOL CALL FORMAT — FOLLOW EXACTLY:
+
+When you need to use a tool, output ONLY the following JSON block at the end of your response:
+
+{"tool_calls":[{"name":"TOOL_NAME","arguments":{"PARAM_NAME":"VALUE"}}]}
+
+RULES:
+1) Output the JSON block ONLY when you need to use a tool.
+2) The JSON must be valid and parseable.
+3) Do NOT include any other text after the JSON block.
+4) Do NOT output explanations or internal monologue before the JSON.
+5) Use the exact parameter names defined in the tool schema.
+
+Example:
+{"tool_calls":[{"name":"search_web","arguments":{"query":"最新AI新闻"}}]}`
+  }
+];
+
+const USE_TOOL_CALL = parseInt(process.env.TOOL_CALL_MODE || '0', 10);
+const TOOL_CALL_CONFIG = TOOL_CALL_PRESETS[USE_TOOL_CALL];
+
+const hasToolCallEnabled = TOOL_CALL_CONFIG !== null && USE_TOOL_CALL > 0;
+
+if (hasToolCallEnabled) {
+  logger.info(`工具调用已启用: ${TOOL_CALL_CONFIG.name} (风险等级: ${TOOL_CALL_CONFIG.riskLevel})`);
+  if (TOOL_CALL_CONFIG.riskLevel === 'high') {
+    logger.warn('⚠️ 警告: DSML格式可能导致账号被封禁，请谨慎使用！');
+  }
+}
+
+function buildToolCallInstruction(tools) {
+  if (!hasToolCallEnabled || !tools || !Array.isArray(tools) || tools.length === 0) {
+    return '';
+  }
+  
+  const toolNames = tools.map(t => {
+    if (typeof t === 'string') return t;
+    return t.function?.name || t.name || '';
+  }).filter(Boolean);
+  
+  if (toolNames.length === 0) {
+    return '';
+  }
+  
+  let instruction = TOOL_CALL_CONFIG.instruction;
+  
+  instruction += '\n\nAVAILABLE TOOLS:\n\n';
+  for (const tool of tools) {
+    if (typeof tool === 'string') {
+      instruction += `- ${tool}\n`;
+    } else {
+      const name = tool.function?.name || tool.name || 'unknown';
+      const desc = tool.function?.description || tool.description || '';
+      const params = tool.function?.parameters || tool.parameters || {};
+      
+      instruction += `Tool: ${name}\n`;
+      if (desc) {
+        instruction += `Description: ${desc}\n`;
+      }
+      if (params.properties) {
+        instruction += `Parameters: ${JSON.stringify(params)}\n`;
+      } else if (params.type === 'object' || typeof params === 'object') {
+        instruction += `Parameters: ${JSON.stringify(params)}\n`;
+      }
+      instruction += '\n';
+    }
+  }
+  
+  return instruction;
+}
+
+function parseToolCallsFromResponse(text, availableTools) {
+  if (!hasToolCallEnabled) {
+    return null;
+  }
+  
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return null;
+  }
+  
+  let parsed = null;
+  
+  if (USE_TOOL_CALL === 1) {
+    parsed = parseDSMLToolCalls(trimmed);
+  } else if (USE_TOOL_CALL === 2) {
+    parsed = parseXMLToolCalls(trimmed);
+  } else if (USE_TOOL_CALL === 3) {
+    parsed = parseJSONToolCalls(trimmed);
+  }
+  
+  if (parsed && parsed.length > 0) {
+    logger.debug(`解析到 ${parsed.length} 个工具调用`);
+    return parsed;
+  }
+  
+  return null;
+}
+
+function parseDSMLToolCalls(text) {
+  const toolCalls = [];
+  const dsmlPattern = /<\|DSML\|tool_calls\>([\s\S]*?)<\/\|DSML\|tool_calls\>/gi;
+  const invokePattern = /<\|DSML\|invoke\s+name=["']([^"']+)["']\s*>([\s\S]*?)<\/\|DSML\|invoke\>/gi;
+  
+  let match;
+  while ((match = invokePattern.exec(text)) !== null) {
+    const name = match[1];
+    const paramsText = match[2];
+    
+    const params = {};
+    const paramPattern = /<\|DSML\|parameter\s+name=["']([^"']+)["']\]([\s\S]*?)(?:<\/|<\|\s*DSML\|\s*parameter)>/gi;
+    let paramMatch;
+    
+    while ((paramMatch = paramPattern.exec(paramsText)) !== null) {
+      let value = paramMatch[2].trim();
+      if (value.startsWith('<![CDATA[') && value.endsWith(']]>')) {
+        value = value.slice(9, -3);
+      }
+      params[paramMatch[1]] = value;
+    }
+    
+    toolCalls.push({ name, arguments: params });
+  }
+  
+  return toolCalls;
+}
+
+function parseXMLToolCalls(text) {
+  const toolCalls = [];
+  const invokePattern = /<invoke\s+name=["']([^"']+)["']\s*>([\s\S]*?)<\/invoke>/gi;
+  
+  let match;
+  while ((match = invokePattern.exec(text)) !== null) {
+    const name = match[1];
+    const paramsText = match[2];
+    
+    const params = {};
+    const paramPattern = /<param\s+name=["']([^"']+)["']\s*>([\s\S]*?)<\/param>/gi;
+    let paramMatch;
+    
+    while ((paramMatch = paramPattern.exec(paramsText)) !== null) {
+      let value = paramMatch[2].trim();
+      if (value.startsWith('<![CDATA[') && value.endsWith(']]>')) {
+        value = value.slice(9, -3);
+      }
+      params[paramMatch[1]] = value;
+    }
+    
+    toolCalls.push({ name, arguments: params });
+  }
+  
+  return toolCalls;
+}
+
+function parseJSONToolCalls(text) {
+  const jsonMatch = text.match(/\{[\s\S]*?"tool_calls"[\s\S]*?\}[\s\S]*?\}/);
+  if (!jsonMatch) {
+    return null;
+  }
+  
+  try {
+    const parsed = JSON.parse(jsonMatch[0]);
+    if (parsed.tool_calls && Array.isArray(parsed.tool_calls)) {
+      return parsed.tool_calls.map(call => {
+        if (typeof call === 'string') {
+          return { name: call, arguments: {} };
+        }
+        return {
+          name: call.name || call.function?.name || '',
+          arguments: call.arguments || call.function?.arguments || {}
+        };
+      }).filter(call => call.name);
+    }
+  } catch (e) {
+    logger.debug(`JSON工具调用解析失败: ${e.message}`);
+  }
+  
+  return result;
+}
+
+function formatToolResultForPrompt(toolCallId, toolName, result) {
+  let formattedResult;
+  if (typeof result === 'string') {
+    formattedResult = result;
+  } else if (result === null || result === undefined) {
+    formattedResult = 'null';
+  } else {
+    try {
+      formattedResult = JSON.stringify(result);
+    } catch (e) {
+      formattedResult = String(result);
+    }
+  }
+  
+  const cdataContent = escapeForCDATA(formattedResult);
+  
+  if (USE_TOOL_CALL === 1) {
+    return `<|tool_results|>
+<|tool_result| tool_call_id="${toolCallId}" tool_name="${toolName}">
+<|content|><![CDATA[${cdataContent}]]><|end|>
+</|tool_result|>
+</|tool_results|>`;
+  } else if (USE_TOOL_CALL === 2) {
+    return `<tool_results>
+<tool_result tool_call_id="${toolCallId}" tool_name="${toolName}">
+<content><![CDATA[${cdataContent}]]></content>
+</tool_result>
+</tool_results>`;
+  } else if (USE_TOOL_CALL === 3) {
+    return `Tool Result for ${toolName}:\n${formattedResult}`;
+  }
+  
+  return `Tool ${toolName} returned: ${formattedResult}`;
+}
+
+function escapeForCDATA(text) {
+  if (typeof text !== 'string') {
+    text = String(text);
+  }
+  return text.replace(/]]>/g, ']]]]><![CDATA[>');
+}
+
+function processMessagesWithToolCalls(messages, customTools) {
+  if (!hasToolCallEnabled || !customTools || customTools.length === 0) {
+    return messages;
+  }
+  
+  let toolCallInstruction = buildToolCallInstruction(customTools);
+  const result = [];
+  
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      result.push({
+        ...msg,
+        content: msg.content + '\n\n' + toolCallInstruction
+      });
+    } else if (msg.role === 'tool') {
+      const toolCallId = msg.tool_call_id || msg.id || '';
+      const toolName = msg.name || customTools.find(t => {
+        const name = t.function?.name || t.name || '';
+        return t.function?.name === msg.tool_call_id || name === toolCallId;
+      })?.function?.name || 'unknown';
+      const formattedResult = formatToolResultForPrompt(toolCallId, toolName, msg.content);
+      result.push({
+        role: 'tool',
+        content: formattedResult,
+        tool_call_id: toolCallId,
+        name: toolName
+      });
+    } else {
+      result.push(msg);
+    }
+  }
+  
+  if (!result.some(m => m.role === 'system')) {
+    return [
+      { role: 'system', content: toolCallInstruction },
+      ...result
+    ];
+  }
+  
+  return result;
+}
+
+function injectToolCallInstruction(messages, instruction) {
+  if (!instruction) {
+    return messages;
+  }
+  
+  const result = messages.map(msg => {
+    if (msg.role === 'system') {
+      return {
+        ...msg,
+        content: msg.content + '\n\n' + instruction
+      };
+    }
+    return msg;
+  });
+  
+  if (!result.some(msg => msg.role === 'system')) {
+    return [
+      { role: 'system', content: instruction },
+      ...result
+    ];
+  }
+  
+  return result;
+}
+
 // ========================================
 
 // 导入正确的POW WASM实现
@@ -892,6 +1245,11 @@ async function makeDeepSeekRequest(requestBody, headers) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 120000);
   
+  logger.debug('========== 发送请求到 DeepSeek ==========');
+  logger.debug('URL:', DEEPSEEK_API_URL);
+  logger.debug('请求体:', JSON.stringify(requestBody, null, 2));
+  logger.debug('=========================================');
+  
   const response = await fetch(DEEPSEEK_API_URL, {
     method: 'POST',
     headers,
@@ -917,6 +1275,7 @@ async function makeDeepSeekRequest(requestBody, headers) {
       
       const chunkStr = decoder.decode(value, { stream: true });
       rawData += chunkStr;
+      
       extractContentFromSSE(chunkStr);
     }
   } catch (error) {
@@ -926,9 +1285,14 @@ async function makeDeepSeekRequest(requestBody, headers) {
   return { reasoningContent, responseContent, startTime, rawData };
 }
 
-async function makeDeepSeekStreamRequest(requestBody, headers, res, model, includeReasoning) {
+async function makeDeepSeekStreamRequest(requestBody, headers, res, model, includeReasoning, customTools) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 120000);
+  
+  logger.debug('========== [流式] 发送请求到 DeepSeek ==========');
+  logger.debug('URL:', DEEPSEEK_API_URL);
+  logger.debug('请求体:', JSON.stringify(requestBody, null, 2));
+  logger.debug('================================================');
   
   const response = await fetch(DEEPSEEK_API_URL, {
     method: 'POST',
@@ -943,8 +1307,20 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
   const startTime = Date.now();
   let firstChunk = true;
   let rawData = '';
+  let accumulatedText = '';
   let headersSent = false;
   let hasContent = false;
+  
+  let inToolCallBlock = false;
+  let toolCallBuffer = '';
+  let toolCallsDetected = [];
+  let toolCallStartPattern = '';
+  
+  const toolCallPatterns = {
+    1: { start: '<|tool_results>', end: '</|tool_results|>' },
+    2: { start: '<tool_results>', end: '</tool_results>' },
+    3: { start: '{"tool_calls"', end: '}' }
+  };
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -956,6 +1332,86 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
           const { done, value } = await reader.read();
           if (done) {
             if (headersSent) {
+              if (hasToolCallEnabled && customTools && customTools.length > 0) {
+                logger.debug('========== [流式] 流结束，解析工具调用 ==========');
+                logger.debug('检测到的工具调用块数量:', toolCallsDetected.length);
+                logger.debug('检测到的工具调用块:', toolCallsDetected);
+                logger.debug('累积文本长度:', accumulatedText.length);
+                logger.debug('累积文本:', accumulatedText);
+                
+                let parsedToolCalls = [];
+                
+                if (toolCallsDetected.length > 0) {
+                  for (const block of toolCallsDetected) {
+                    const parsed = parseToolCallsFromResponse(block, customTools);
+                    if (parsed && parsed.length > 0) {
+                      parsedToolCalls = parsedToolCalls.concat(parsed);
+                    }
+                  }
+                }
+                
+                if (parsedToolCalls.length === 0) {
+                  logger.debug('从累积文本中解析工具调用...');
+                  parsedToolCalls = parseToolCallsFromResponse(accumulatedText, customTools);
+                }
+                
+                logger.debug('解析结果:', parsedToolCalls);
+                logger.debug('================================================');
+                
+                logger.debug('========== [流式] DeepSeek 原始响应 ==========');
+                logger.debug('响应长度:', rawData?.length || 0);
+                // logger.debug('原始数据:', rawData);
+                logger.debug('思考内容:', accumulatedText);
+                logger.debug('================================================');
+                
+                if (parsedToolCalls && parsedToolCalls.length > 0) {
+                  logger.debug(`流式响应中解析到 ${parsedToolCalls.length} 个工具调用`);
+                  
+                  for (const tc of parsedToolCalls) {
+                    const toolCallChunk = {
+                      id: `chatcmpl-${generateUUID()}`,
+                      object: 'chat.completion.chunk',
+                      created: Math.floor(startTime / 1000),
+                      model: model || 'deepseek-chat',
+                      choices: [{
+                        index: 0,
+                        delta: {
+                          content: '',
+                          tool_calls: [{
+                            index: 0,
+                            id: `call_${generateUUID().replace(/-/g, '')}`,
+                            type: 'function',
+                            function: {
+                              name: tc.name,
+                              arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments)
+                            }
+                          }]
+                        },
+                        finish_reason: null
+                      }]
+                    };
+                    res.write(`data: ${JSON.stringify(toolCallChunk)}\n\n`);
+                  }
+                  
+                  const finishData = {
+                    id: `chatcmpl-${generateUUID()}`,
+                    object: 'chat.completion.chunk',
+                    created: Math.floor(startTime / 1000),
+                    model: model || 'deepseek-chat',
+                    choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]
+                  };
+                  res.write(`data: ${JSON.stringify(finishData)}\n\n`);
+                  res.write('data: [DONE]\n\n');
+                  res.end();
+                  logger.debug('========== [流式-工具调用] 发送给客户端的最终数据 ==========');
+                  logger.debug('累积内容:', accumulatedText);
+                  logger.debug('解析到的工具调用:', parsedToolCalls);
+                  logger.debug('==============================================================');
+                  resolve({ rawData, accumulatedText, hasError: false, headersSent, toolCalls: parsedToolCalls });
+                  return;
+                }
+              }
+              
               const finishData = {
                 id: `chatcmpl-${generateUUID()}`,
                 object: 'chat.completion.chunk',
@@ -966,11 +1422,14 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
               res.write(`data: ${JSON.stringify(finishData)}\n\n`);
               res.write('data: [DONE]\n\n');
               res.end();
-              resolve({ rawData, hasError: false, headersSent });
+              logger.debug('========== [流式] 发送给客户端的最终数据 ==========');
+              logger.debug('累积内容:', accumulatedText);
+              logger.debug('==================================================');
+              resolve({ rawData, accumulatedText, hasError: false, headersSent });
             } else if (!hasContent) {
-              resolve({ rawData, hasError: true, headersSent: false });
+              resolve({ rawData, accumulatedText, hasError: true, headersSent: false });
             } else {
-              resolve({ rawData, hasError: false, headersSent });
+              resolve({ rawData, accumulatedText, hasError: false, headersSent });
             }
             return;
           }
@@ -979,7 +1438,7 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
           rawData += chunkStr;
 
           if (rawData.includes('INVALID_POW_RESPONSE') || rawData.includes('"code":40301')) {
-            resolve({ rawData, hasError: true, headersSent: false });
+            resolve({ rawData, accumulatedText, hasError: true, headersSent: false });
             return;
           }
 
@@ -1006,6 +1465,40 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
                 for (const token of tokens) {
                   if (token.content && token.content.trim() !== '') {
                     hasContent = true;
+                    const content = token.content;
+                    
+                    if (hasToolCallEnabled && customTools && customTools.length > 0) {
+                      toolCallBuffer += content;
+                      
+                      const pattern = toolCallPatterns[USE_TOOL_CALL];
+                      if (pattern) {
+                        if (!inToolCallBlock && toolCallBuffer.includes(pattern.start)) {
+                          inToolCallBlock = true;
+                          toolCallStartPattern = pattern.start;
+                          const idx = toolCallBuffer.indexOf(pattern.start);
+                          accumulatedText += toolCallBuffer.substring(0, idx);
+                          toolCallBuffer = toolCallBuffer.substring(idx);
+                          logger.debug('[工具调用检测] 检测到工具调用块开始:', pattern.start);
+                        }
+                        
+                        if (inToolCallBlock && toolCallBuffer.includes(pattern.end)) {
+                          inToolCallBlock = false;
+                          const idx = toolCallBuffer.indexOf(pattern.end) + pattern.end.length;
+                          const blockContent = toolCallBuffer.substring(0, idx);
+                          toolCallBuffer = '';
+                          toolCallsDetected.push(blockContent);
+                          logger.debug('[工具调用检测] 检测到工具调用块结束:', pattern.end);
+                          logger.debug('[工具调用检测] 工具调用块内容:', blockContent);
+                          continue;
+                        }
+                        
+                        if (inToolCallBlock) {
+                          continue;
+                        }
+                      }
+                    }
+                    
+                    accumulatedText += content;
                   }
                 }
 
@@ -1041,6 +1534,14 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
           }
         }
       } catch (err) {
+        logger.debug('========== [流式] 客户端终止或发生错误 ==========');
+        logger.debug('错误类型:', err.name || 'Unknown');
+        logger.debug('错误信息:', err.message);
+        logger.debug('已发送响应头:', headersSent);
+        logger.debug('累积内容长度:', accumulatedText.length);
+        logger.debug('累积内容:', accumulatedText);
+        logger.debug('================================================');
+        
         if (headersSent) {
           res.end();
         }
@@ -1378,7 +1879,18 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
       searchEnabled = true;
     }
   }
-
+  
+  // 提取自定义工具（非 web_search 类型的工具）
+  let customTools = [];
+  if (tools && Array.isArray(tools)) {
+    customTools = tools.filter(tool => 
+      tool && tool.type !== 'web_search' && tool.type !== 'web_search_preview'
+    );
+  }
+  
+  // 构建工具调用指令
+  const toolCallInstruction = buildToolCallInstruction(customTools);
+  
   // 获取 model_type（基础模型类型）
   const modelType = baseType;
   // 获取显示用的 DeepSeek 模型 ID（带后缀）
@@ -1417,8 +1929,16 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
   }
   logger.debug(`创建新会话: ${chatSessionId}`);
 
+  // 处理消息中的工具调用相关逻辑
+  let processedMessages = messages;
+  if (hasToolCallEnabled && customTools.length > 0) {
+    processedMessages = processMessagesWithToolCalls(messages, customTools);
+  } else if (toolCallInstruction) {
+    processedMessages = injectToolCallInstruction(messages, toolCallInstruction);
+  }
+
   // 使用 messagesPrepare 格式化所有消息（支持多轮对话）
-  const prompt = messagesPrepare(messages);
+  const prompt = messagesPrepare(processedMessages);
 
   // 构建请求体
   const requestBody = {
@@ -1462,14 +1982,17 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
   try {
     // 流式请求使用专门的流式处理函数
     if (stream) {
-      // 创建一个包装函数，用于记录响应内容
-      let streamContent = '';
-      let streamReasoningContent = '';
-      const originalMakeDeepSeekStreamRequest = makeDeepSeekStreamRequest;
-      
-      // 重写 makeDeepSeekStreamRequest 以捕获内容，但这里我们用另一种方式
-      // 我们先正常发送请求，然后在响应结束后检查
-      const result = await makeDeepSeekStreamRequest(requestBody, headers, res, displayModelId, includeReasoning);
+      let result;
+      try {
+        result = await makeDeepSeekStreamRequest(requestBody, headers, res, displayModelId, includeReasoning, customTools);
+      } catch (streamError) {
+        logger.debug('========== [流式] 请求被拒绝或发生错误 ==========');
+        logger.debug('错误类型:', streamError.name || 'Unknown');
+        logger.debug('错误信息:', streamError.message);
+        logger.debug('如果错误为 AbortError，通常是客户端主动终止了请求');
+        logger.debug('==============================================');
+        return;
+      }
       
       // 如果有错误但尚未发送响应头
       if (result.hasError && !result.headersSent) {
@@ -1519,7 +2042,7 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
             res.setHeader('X-Account-Id', maskEmail(newAuthData.email));
                 
                 // 重试
-                const retryResult = await makeDeepSeekStreamRequest(requestBody, newHeaders, res, displayModelId, includeReasoning);
+                const retryResult = await makeDeepSeekStreamRequest(requestBody, newHeaders, res, displayModelId, includeReasoning, customTools);
                 if (!retryResult.hasError || retryResult.headersSent) {
                   return;
                 }
@@ -1533,7 +2056,7 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
         const newPowResponse = await getPowChallengeAndSolve(authData.authorization);
         if (newPowResponse) {
           headers['x-ds-pow-response'] = newPowResponse;
-          const retryResult = await makeDeepSeekStreamRequest(requestBody, headers, res, displayModelId, includeReasoning);
+          const retryResult = await makeDeepSeekStreamRequest(requestBody, headers, res, displayModelId, includeReasoning, customTools);
           if (retryResult.hasError && !retryResult.headersSent) {
             // 重试失败，返回错误
             res.writeHead(400, {
@@ -1553,9 +2076,12 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
 
     // 非流式请求
     let { reasoningContent: rc, responseContent: cc, startTime, rawData } = await makeDeepSeekRequest(requestBody, headers);
-    logger.debug('DeepSeek原始响应:', rawData.slice(0, 300));
+    logger.debug('========== DeepSeek 原始响应 ==========');
+    logger.debug('响应长度:', rawData?.length || 0);
+    logger.debug('原始数据:', rawData);
     logger.debug('思考内容:', rc);
     logger.debug('回答内容:', cc);
+    logger.debug('======================================');
 
     if (rawData?.includes('INVALID_POW_RESPONSE')) {
       logger.warn('POW无效，重新获取...');
@@ -1564,7 +2090,10 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
         headers['x-ds-pow-response'] = newPowResponse;
         try {
           const retry = await makeDeepSeekRequest(requestBody, headers);
-          logger.debug('重试响应:', retry.rawData.slice(0, 300));
+          logger.debug('========== 重试响应 ==========');
+          logger.debug('响应长度:', retry.rawData?.length || 0);
+          logger.debug('原始数据:', retry.rawData);
+          logger.debug('===========================');
           if (!retry.rawData?.includes('INVALID_POW_RESPONSE')) {
             rc = retry.reasoningContent;
             cc = retry.responseContent;
@@ -1628,9 +2157,39 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
               const retry = await makeDeepSeekRequest(requestBody, newHeaders);
               const newFullContent = retry.responseContent || retry.reasoningContent;
               if (newFullContent) {
-                const newMessage = { role: 'assistant', content: retry.responseContent || '' };
+                let retryContent = retry.responseContent || '';
+                let retryToolCalls = null;
+                
+                if (hasToolCallEnabled && customTools.length > 0) {
+                  const parsed = parseToolCallsFromResponse(retryContent, customTools);
+                  if (parsed && parsed.length > 0) {
+                    retryToolCalls = parsed;
+                  }
+                }
+                
+                const newMessage = { role: 'assistant', content: retryContent };
                 if (includeReasoning && retry.reasoningContent) {
                   newMessage.reasoning_content = retry.reasoningContent;
+                }
+                
+                const retryChoices = [{
+                  index: 0,
+                  message: newMessage,
+                  finish_reason: retryToolCalls ? 'tool_calls' : 'stop'
+                }];
+                
+                if (retryToolCalls) {
+                  retryChoices[0].message.content = '';
+                  const toolCallId = `call_${generateUUID().replace(/-/g, '')}`;
+                  retryChoices[0].tool_calls = retryToolCalls.map((tc, idx) => ({
+                    index: idx,
+                    id: toolCallId.slice(0, -4) + String(idx).padStart(4, '0'),
+                    type: 'function',
+                    function: {
+                      name: tc.name,
+                      arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments)
+                    }
+                  }));
                 }
                 
                 const openAIResponse = {
@@ -1638,11 +2197,7 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
                   object: 'chat.completion',
                   created: Math.floor(retry.startTime / 1000),
                   model: displayModelId,
-                  choices: [{
-                    index: 0,
-                    message: newMessage,
-                    finish_reason: 'stop'
-                  }],
+                  choices: retryChoices,
                   usage: {
                     prompt_tokens: Math.ceil(prompt.length / 4),
                     completion_tokens: Math.ceil(newFullContent.length / 4),
@@ -1664,27 +2219,61 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
       return;
     }
 
-    const message = { role: 'assistant', content: cc || '' };
+    let finalContent = cc || '';
+    let toolCalls = null;
+    
+    if (hasToolCallEnabled && customTools.length > 0) {
+      const parsed = parseToolCallsFromResponse(finalContent, customTools);
+      if (parsed && parsed.length > 0) {
+        toolCalls = parsed;
+        for (const tc of toolCalls) {
+          logger.debug(`解析到工具调用: ${tc.name}`);
+        }
+      }
+    }
+    
+    const message = { role: 'assistant', content: finalContent };
     if (includeReasoning && rc) {
       message.reasoning_content = rc;
     }
-
+    
+    const choices = [{
+      index: 0,
+      message: message,
+      finish_reason: toolCalls ? 'tool_calls' : 'stop'
+    }];
+    
+    if (toolCalls) {
+      choices[0].message.content = '';
+      const toolCallId = `call_${generateUUID().replace(/-/g, '')}`;
+      choices[0].tool_calls = toolCalls.map((tc, idx) => ({
+        index: idx,
+        id: toolCallId.slice(0, -4) + String(idx).padStart(4, '0'),
+        type: 'function',
+        function: {
+          name: tc.name,
+          arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments)
+        }
+      }));
+    }
+    
     const openAIResponse = {
       id: `chatcmpl-${generateUUID()}`,
       object: 'chat.completion',
       created: Math.floor(startTime / 1000),
       model: displayModelId,
-      choices: [{
-        index: 0,
-        message: message,
-        finish_reason: 'stop'
-      }],
+      choices: choices,
       usage: {
         prompt_tokens: Math.ceil(prompt.length / 4),
         completion_tokens: Math.ceil(fullContent.length / 4),
         total_tokens: Math.ceil(prompt.length / 4) + Math.ceil(fullContent.length / 4)
       }
     };
+    
+    logger.debug('========== [非流式] 发送给客户端的最终数据 ==========');
+    logger.debug('响应数据:', JSON.stringify(openAIResponse, null, 2));
+    logger.debug('====================================================');
+    
     res.json(openAIResponse);
   } catch (error) {
     let errorMessage = error.message || 'Internal server error';
