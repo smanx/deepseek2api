@@ -45,16 +45,16 @@ function handleModels(req, res) {
 }
 
 function handleHealth(req, res) {
-  const { authService } = require('../services/auth');
-  res.json(getAccountHealthData(authService, false));
+  const { authService, maskEmail } = require('../services/auth');
+  res.json(getAccountHealthData(authService, false, maskEmail));
 }
 
 function handleHealthDetail(req, res) {
   const { authService, maskEmail } = require('../services/auth');
-  res.json(getAccountHealthData(authService, true));
+  res.json(getAccountHealthData(authService, true, maskEmail));
 }
 
-function getAccountHealthData(authService, includeDetails) {
+function getAccountHealthData(authService, includeDetails, maskEmail) {
   const accounts = authService.getAccounts();
   const authCache = authService.authCache || [];
   

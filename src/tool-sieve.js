@@ -9,7 +9,19 @@ const {
   repairMissingXMLToolCallsWrapper,
   normalizeFullwidthASCII,
   extractStandaloneCDATA,
-  parseJSONLiteralValue
+  parseJSONLiteralValue,
+  isPartialToolMarkupTagPrefix,
+  sanitizeLooseCDATA,
+  trimWrappingJSONFence,
+  repairAndParseJSON,
+  FULLWIDTH_LT_VARIANTS,
+  FULLWIDTH_GT_VARIANTS,
+  FULLWIDTH_SLASH_VARIANTS,
+  parseFenceOpen,
+  isFenceClose,
+  markdownCodeSpanEnd,
+  cdataEndLooksStructural,
+  cdataOffsetIsInsideMarkdownFence
 } = require('./utils/tool-calls');
 
 const TOOL_CALL_BLOCK_TYPE = {
@@ -38,7 +50,26 @@ function createToolSieveState(toolCallMode) {
     accumulatedText: '',
     markdownCodeSpanTicks: 0,
     inCodeFence: false,
-    codeFenceMarker: ''
+    codeFenceMarker: '',
+    codeFenceStack: [],
+    codeFencePendingTicks: 0,
+    codeFencePendingTildes: 0,
+    codeFenceNotLineStart: false,
+    toolNameSent: false,
+    toolName: '',
+    toolArgsStart: 0,
+    toolArgsSent: 0,
+    toolArgsString: false,
+    toolArgsDone: false,
+    currentToolIndex: 0
+  };
+}
+
+function createToolCallDelta(index, name, args) {
+  return {
+    index,
+    name,
+    arguments: args
   };
 }
 
@@ -60,29 +91,10 @@ function atMarkdownFenceLineStart(text, idx) {
   return true;
 }
 
-function parseFenceOpen(line) {
-  const trimmed = line.replace(/^[\t ]+/, '');
-  if (trimmed.length < 3) return null;
-  const ch = trimmed[0];
-  if (ch !== '`' && ch !== '~') return null;
-  const count = countBacktickRun(trimmed, 0);
-  if (count < 3) return null;
-  return trimmed.slice(0, count);
-}
-
-function isFenceClose(line, marker) {
-  if (!marker) return false;
-  const trimmed = line.replace(/^[\t ]+/, '');
-  if (!trimmed.startsWith(marker[0])) return false;
-  const count = countBacktickRun(trimmed, 0);
-  if (count < marker.length) return false;
-  const rest = trimmed.slice(count).trim();
-  return rest === '';
-}
-
 function insideCodeFenceWithState(state, text) {
   let inFence = state.inCodeFence;
   let fenceMarker = state.codeFenceMarker;
+  let fenceStack = [...state.codeFenceStack];
   
   const lines = text.split('\n');
   for (let i = 0; i < lines.length - 1; i++) {
@@ -92,14 +104,99 @@ function insideCodeFenceWithState(state, text) {
       if (marker) {
         inFence = true;
         fenceMarker = marker;
+        fenceStack.push(marker.length);
       }
     } else if (isFenceClose(line, fenceMarker)) {
-      inFence = false;
-      fenceMarker = '';
+      if (fenceStack.length > 0) {
+        fenceStack.pop();
+      }
+      if (fenceStack.length === 0) {
+        inFence = false;
+        fenceMarker = '';
+      } else {
+        fenceMarker = '`'.repeat(fenceStack[fenceStack.length - 1]);
+      }
     }
   }
   
+  state.codeFenceStack = fenceStack;
   return inFence;
+}
+
+function simulateCodeFenceState(text, startInFence, startFenceStack, startFenceMarker) {
+  let inFence = startInFence;
+  let fenceStack = startFenceStack ? [...startFenceStack] : [];
+  let fenceMarker = startFenceMarker || '';
+  
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inFence) {
+      const marker = parseFenceOpen(line);
+      if (marker) {
+        inFence = true;
+        fenceMarker = marker;
+        fenceStack.push(marker.length);
+      }
+    } else if (isFenceClose(line, fenceMarker)) {
+      if (fenceStack.length > 0) {
+        fenceStack.pop();
+      }
+      if (fenceStack.length === 0) {
+        inFence = false;
+        fenceMarker = '';
+      } else {
+        fenceMarker = '`'.repeat(fenceStack[fenceStack.length - 1]);
+      }
+    }
+  }
+  
+  return { inFence, fenceStack, fenceMarker };
+}
+
+function countFenceMarkers(text, marker) {
+  let count = 0;
+  const lines = text.split('\n');
+  for (const line of lines) {
+    const trimmed = line.replace(/^[\t ]+/, '');
+    if (trimmed.startsWith(marker[0])) {
+      let run = 0;
+      for (const ch of trimmed) {
+        if (ch === marker[0]) run++;
+        else break;
+      }
+      if (run >= marker.length) {
+        const rest = trimmed.slice(run).trim();
+        if (rest === '' || run >= 4) {
+          count++;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function enhancedTrimWrappingJSONFence(prefix, suffix) {
+  let trimmedPrefix = prefix;
+  let trimmedSuffix = suffix;
+  
+  const prefixFenceMatch = prefix.match(/\n*(`{3,}|~{3,})(?:json)?\s*\n*$/i);
+  if (prefixFenceMatch) {
+    const fenceMarker = prefixFenceMatch[1];
+    const fenceCount = countFenceMarkers(prefix.slice(0, prefixFenceMatch.index), fenceMarker);
+    
+    if (fenceCount % 2 === 0) {
+      trimmedPrefix = prefix.slice(0, prefixFenceMatch.index);
+    }
+  }
+  
+  const suffixFenceMatch = suffix.match(/^\n*(`{3,}|~{3,})\s*\n*/);
+  if (suffixFenceMatch) {
+    const fenceMarker = suffixFenceMatch[1];
+    trimmedSuffix = suffix.slice(suffixFenceMatch[0].length);
+  }
+  
+  return { prefix: trimmedPrefix, suffix: trimmedSuffix };
 }
 
 function markdownCodeSpanStateAt(state, text) {
@@ -144,52 +241,27 @@ function markdownCodeSpanCloses(text, ticks) {
   return false;
 }
 
-function isPartialToolMarkupTagPrefix(text) {
-  if (!text || text[0] !== '<') return false;
-  if (text.includes('>') || text.includes('\uFF1E')) return false;
+function findPartialXMLToolTagStart(s) {
+  let lastLT = -1;
   
-  let i = 1;
-  while (i < text.length && text[i] === '<') {
-    i++;
-  }
-  
-  if (i >= text.length) return true;
-  
-  if (text[i] === '/' || normalizeFullwidthASCII(text[i]) === '/') {
-    i++;
-  }
-  
-  const partialPatterns = [
-    'tool_calls', 'tool-calls', 'toolcalls',
-    'invoke', 'parameter', 'param',
-    'dsml'
-  ];
-  
-  const remaining = text.slice(i).toLowerCase();
-  for (const pattern of partialPatterns) {
-    if (pattern.startsWith(remaining) || remaining.startsWith(pattern.slice(0, remaining.length))) {
-      return true;
+  for (let i = s.length - 1; i >= 0; i--) {
+    if (FULLWIDTH_LT_VARIANTS.includes(s[i])) {
+      lastLT = i;
+      break;
     }
   }
   
-  return false;
-}
-
-function findPartialXMLToolTagStart(s) {
-  const asciiIdx = s.lastIndexOf('<');
-  const fullwidthIdx = s.lastIndexOf('\uFF1C');
-  
-  const lastLT = Math.max(asciiIdx, fullwidthIdx);
   if (lastLT < 0) return -1;
   
   let start = lastLT;
-  while (start > 0 && s[start - 1] === '<') {
+  while (start > 0 && FULLWIDTH_LT_VARIANTS.includes(s[start - 1])) {
     start--;
   }
   
   const tail = s.slice(start);
-  if (tail.includes('>') || tail.includes('\uFF1E')) {
-    return -1;
+  
+  for (const gt of FULLWIDTH_GT_VARIANTS) {
+    if (tail.includes(gt)) return -1;
   }
   
   if (isPartialToolMarkupTagPrefix(tail)) {
@@ -200,7 +272,7 @@ function findPartialXMLToolTagStart(s) {
 }
 
 function includeDuplicateLeadingLessThan(s, idx) {
-  while (idx > 0 && s[idx - 1] === '<') {
+  while (idx > 0 && FULLWIDTH_LT_VARIANTS.includes(s[idx - 1])) {
     idx--;
   }
   return idx;
@@ -605,6 +677,11 @@ function tryCompleteXMLCapture(state, captured, customTools, force) {
   
   if (hasOpenXMLToolTag(captured)) {
     if (force) {
+      const sanitized = sanitizeLooseCDATA(captured);
+      const sanitizedResult = consumeXMLToolCapture(sanitized, customTools);
+      if (sanitizedResult.ready && sanitizedResult.calls.length > 0) {
+        return sanitizedResult;
+      }
       return { ready: true, prefix: captured, calls: [], suffix: '' };
     }
     return { ready: false, prefix: '', calls: [], suffix: '' };
@@ -612,6 +689,11 @@ function tryCompleteXMLCapture(state, captured, customTools, force) {
   
   if (shouldKeepBareInvokeCapture(captured)) {
     if (force) {
+      const sanitized = sanitizeLooseCDATA(captured);
+      const sanitizedResult = consumeXMLToolCapture(sanitized, customTools);
+      if (sanitizedResult.ready && sanitizedResult.calls.length > 0) {
+        return sanitizedResult;
+      }
       return { ready: true, prefix: captured, calls: [], suffix: '' };
     }
     return { ready: false, prefix: '', calls: [], suffix: '' };
@@ -669,9 +751,13 @@ function tryCompleteJSONCapture(state, captured, customTools, force) {
     return { ready: false, prefix: '', calls: [], suffix: '' };
   }
   
-  const prefix = captured.slice(0, startIdx);
+  let prefix = captured.slice(0, startIdx);
   const blockContent = captured.slice(startIdx, endIdx + 1);
-  const suffix = captured.slice(endIdx + 1);
+  let suffix = captured.slice(endIdx + 1);
+  
+  const trimmed = enhancedTrimWrappingJSONFence(prefix, suffix);
+  prefix = trimmed.prefix;
+  suffix = trimmed.suffix;
   
   const parsed = parseToolCallsFromBlock(blockContent, state.mode, customTools);
   
@@ -920,14 +1006,208 @@ function parseDSMLToolCalls(text) {
   return toolCalls;
 }
 
+function processToolSieveChunkWithDeltas(state, chunk, customTools) {
+  const events = processToolSieveChunk(state, chunk, customTools);
+  
+  const deltaEvents = [];
+  for (const event of events) {
+    if (event.type === 'tool_calls') {
+      for (let i = 0; i < event.calls.length; i++) {
+        const call = event.calls[i];
+        const delta = createToolCallDelta(
+          state.currentToolIndex + i,
+          call.name,
+          JSON.stringify(call.arguments || {})
+        );
+        deltaEvents.push({ type: 'tool_call_delta', delta });
+      }
+      state.currentToolIndex += event.calls.length;
+    } else {
+      deltaEvents.push(event);
+    }
+  }
+  
+  return deltaEvents;
+}
+
+function extractIncrementalToolCallDelta(state, chunk, customTools) {
+  if (!state || !state.blockType) {
+    return null;
+  }
+  
+  if (state.capturing && state.blockType === 'json') {
+    return extractIncrementalJSONDelta(state, chunk, customTools);
+  }
+  
+  return null;
+}
+
+function extractIncrementalJSONDelta(state, chunk, customTools) {
+  if (!state.capture) return null;
+  
+  const startIdx = state.capture.indexOf('{"tool_calls"');
+  if (startIdx < 0) return null;
+  
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  let toolCallsArray = null;
+  let toolCallsStart = -1;
+  let toolCallsEnd = -1;
+  
+  for (let i = startIdx; i < state.capture.length; i++) {
+    const char = state.capture[i];
+    
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    
+    if (char === '\\' && inString) {
+      escape = true;
+      continue;
+    }
+    
+    if (char === '"') {
+      inString = !inString;
+      continue;
+    }
+    
+    if (inString) continue;
+    
+    if (char === '{') {
+      depth++;
+    } else if (char === '}') {
+      depth--;
+    } else if (char === '[' && depth === 1) {
+      const toolCallsKey = '"tool_calls"';
+      const beforeArray = state.capture.slice(startIdx, i);
+      if (beforeArray.endsWith(toolCallsKey + ':')) {
+        toolCallsStart = i;
+      }
+    } else if (char === ']' && toolCallsStart >= 0) {
+      toolCallsEnd = i;
+    }
+  }
+  
+  if (toolCallsStart >= 0 && toolCallsEnd >= 0) {
+    const arrayContent = state.capture.slice(toolCallsStart + 1, toolCallsEnd);
+    return parseIncrementalToolCallsArray(arrayContent, state, customTools);
+  }
+  
+  return null;
+}
+
+function parseIncrementalToolCallsArray(arrayContent, state, customTools) {
+  const deltas = [];
+  let currentPos = 0;
+  let currentIndex = 0;
+  
+  while (currentPos < arrayContent.length) {
+    const objStart = arrayContent.indexOf('{', currentPos);
+    if (objStart < 0) break;
+    
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    let objEnd = -1;
+    
+    for (let i = objStart; i < arrayContent.length; i++) {
+      const char = arrayContent[i];
+      
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      
+      if (char === '\\' && inString) {
+        escape = true;
+        continue;
+      }
+      
+      if (char === '"') {
+        inString = !inString;
+        continue;
+      }
+      
+      if (inString) continue;
+      
+      if (char === '{') {
+        depth++;
+      } else if (char === '}') {
+        depth--;
+        if (depth === 0) {
+          objEnd = i;
+          break;
+        }
+      }
+    }
+    
+    if (objEnd < 0) break;
+    
+    const objStr = arrayContent.slice(objStart, objEnd + 1);
+    
+    try {
+      const parsed = JSON.parse(objStr);
+      if (parsed.name || parsed.function?.name) {
+        const name = parsed.name || parsed.function?.name || '';
+        const args = parsed.arguments || parsed.function?.arguments || '';
+        
+        if (typeof args === 'string') {
+          try {
+            JSON.parse(args);
+          } catch {
+            const repaired = repairAndParseJSON(args);
+            if (repaired.found) {
+              deltas.push(createToolCallDelta(currentIndex, name, JSON.stringify(repaired.parsed)));
+            } else {
+              deltas.push(createToolCallDelta(currentIndex, name, args));
+            }
+          }
+        } else {
+          deltas.push(createToolCallDelta(currentIndex, name, JSON.stringify(args)));
+        }
+        currentIndex++;
+      }
+    } catch {
+      // Skip invalid JSON
+    }
+    
+    currentPos = objEnd + 1;
+    
+    if (arrayContent[currentPos] === ',') {
+      currentPos++;
+    }
+  }
+  
+  return deltas.length > 0 ? deltas : null;
+}
+
+function resetIncrementalState(state) {
+  state.toolNameSent = false;
+  state.toolName = '';
+  state.toolArgsStart = 0;
+  state.toolArgsSent = 0;
+  state.toolArgsString = false;
+  state.toolArgsDone = false;
+  state.currentToolIndex = 0;
+}
+
 module.exports = {
   createToolSieveState,
+  createToolCallDelta,
   processToolSieveChunk,
+  processToolSieveChunkWithDeltas,
   flushToolSieve,
   TOOL_CALL_BLOCK_TYPE,
   findPartialXMLToolTagStart,
   hasOpenXMLToolTag,
   shouldKeepBareInvokeCapture,
   consumeXMLToolCapture,
-  parseXMLToolCallsFromBlock
+  parseXMLToolCallsFromBlock,
+  simulateCodeFenceState,
+  countFenceMarkers,
+  enhancedTrimWrappingJSONFence,
+  extractIncrementalToolCallDelta,
+  resetIncrementalState
 };
