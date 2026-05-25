@@ -35,49 +35,59 @@ const OUTPUT_INTEGRITY_GUARD = {
 // ========================================
 // 对话格式标记预设方案
 // ========================================
-// 选择要使用的方案：0-自然对话, 1-方括号, 2-竖线分隔, 3-英语风格
+// 选择要使用的方案：0-自然对话, 1-方括号, 2-竖线分隔, 3-英语风格, 4-DeepSeek原生Marker
 const USE_CHAT_FORMAT = 0;
 
 const CHAT_FORMAT_PRESETS = [
   // 方案0：自然对话风格（推荐，最隐蔽）
   {
     SYSTEM_PREFIX: '\n注意：',
-    SYSTEM_SUFFIX: '',
+    SYSTEM_SUFFIX: '\n',
     USER_PREFIX: '\n你：',
     USER_SUFFIX: '',
     ASSISTANT_PREFIX: '\n我：',
-    ASSISTANT_SUFFIX: '',
+    ASSISTANT_SUFFIX: '\n',
     RESPONSE_PROMPT: '\n我：',
   },
   // 方案1：方括号风格
   {
     SYSTEM_PREFIX: '\n【系统】',
-    SYSTEM_SUFFIX: '',
+    SYSTEM_SUFFIX: '\n【】',
     USER_PREFIX: '\n【用户】',
     USER_SUFFIX: '',
     ASSISTANT_PREFIX: '\n【AI】',
-    ASSISTANT_SUFFIX: '',
+    ASSISTANT_SUFFIX: '\n【】',
     RESPONSE_PROMPT: '\n【AI】',
   },
   // 方案2：竖线分隔风格
   {
     SYSTEM_PREFIX: '\n>>> 系统：',
-    SYSTEM_SUFFIX: '',
+    SYSTEM_SUFFIX: '\n<<<',
     USER_PREFIX: '\n>>> 用户：',
     USER_SUFFIX: '',
     ASSISTANT_PREFIX: '\n>>> 助手：',
-    ASSISTANT_SUFFIX: '',
+    ASSISTANT_SUFFIX: '\n<<<',
     RESPONSE_PROMPT: '\n>>> 助手：',
   },
   // 方案3：英语风格
   {
     SYSTEM_PREFIX: '\nSystem: ',
-    SYSTEM_SUFFIX: '',
+    SYSTEM_SUFFIX: '\n---',
     USER_PREFIX: '\nUser: ',
     USER_SUFFIX: '',
     ASSISTANT_PREFIX: '\nAssistant: ',
-    ASSISTANT_SUFFIX: '',
+    ASSISTANT_SUFFIX: '\n---',
     RESPONSE_PROMPT: '\nAssistant: ',
+  },
+  // 方案4：DeepSeek原生Marker风格（来自ds2api，封号切勿使用）
+  {
+    SYSTEM_PREFIX: '\n<|System|>',
+    SYSTEM_SUFFIX: '<|end▁of▁instructions|>',
+    USER_PREFIX: '\n<|User|>',
+    USER_SUFFIX: '',
+    ASSISTANT_PREFIX: '\n<|Assistant|>',
+    ASSISTANT_SUFFIX: '<|end▁of▁sentence|>',
+    RESPONSE_PROMPT: '\n<|Assistant|>',
   },
 ];
 
