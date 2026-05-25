@@ -2005,12 +2005,24 @@ async function startServer() {
   
   logger.info('可用模型:', getAvailableModels());
   
-  // 清除旧的认证缓存，重新验证所有账号
-  if (fs.existsSync(CACHE_FILE)) {
-    fs.unlinkSync(CACHE_FILE);
-    logger.info('已清除旧的认证缓存');
+  // 加载认证缓存，但不删除整个缓存文件
+  loadAuthCache();
+  
+  // 删除配置中不存在的账号缓存
+  const configuredEmails = new Set(accounts.map(a => a.email));
+  const originalCacheSize = authCache.length;
+  authCache = authCache.filter(cached => {
+    if (configuredEmails.has(cached.email)) {
+      return true;
+    }
+    logger.info(`删除不存在的账号缓存: ${maskEmail(cached.email)}`);
+    return false;
+  });
+  
+  if (authCache.length < originalCacheSize) {
+    saveAuthCache();
+    logger.info(`清理了 ${originalCacheSize - authCache.length} 个不存在的账号缓存`);
   }
-  authCache = [];
 
   // 加载WASM模块
   await loadWasmModule();
@@ -2019,12 +2031,13 @@ async function startServer() {
     logger.warn('未配置账号，请设置环境变量 DEEPSEEK_ACCOUNTS');
     logger.warn('服务将启动，但请求会返回认证错误');
   } else {
-    logger.info(`配置了 ${accounts.length} 个账号，正在验证...`);
+    logger.info(`配置了 ${accounts.length} 个账号，正在检查缓存...`);
 
     // 尝试登录所有账号，更新状态
     for (const acc of accounts) {
       const cached = getAuthByEmail(acc.email);
-      // 如果缓存中没有有效认证，尝试登录
+      
+      // 如果缓存中没有有效认证或已失败，尝试登录
       if (!cached?.authorization || cached?.failed) {
         logger.info(`验证账号: ${maskEmail(acc.email)}`);
         const result = await login(acc.email, acc.password);
@@ -2058,24 +2071,31 @@ async function startServer() {
           updateAuthCache(authData);
           logger.warn(`账号 ${maskEmail(acc.email)} 验证失败: ${result.error}`);
         }
-      } else if (cached?.authorization) {
-        // 已有有效认证，检查是否被封
-        logger.info(`检查账号 ${maskEmail(acc.email)} 是否被封...`);
+      } else if (cached?.authorization && !cached?.isBanned) {
+        // 已有有效认证且未被封禁，跳过验证
+        logger.info(`账号 ${maskEmail(acc.email)} 使用缓存，无需重新验证`);
+      } else if (cached?.authorization && cached?.isBanned) {
+        // 已有缓存但被封禁，检查是否已解封
+        logger.info(`检查封禁账号 ${maskEmail(acc.email)} 是否已解封...`);
         const bannedCheck = await checkAccountBanned(cached.authorization, acc.email);
-        if (bannedCheck.banned) {
+        if (!bannedCheck.banned) {
+          // 已解封，更新状态
           const authData = {
             email: acc.email,
             authorization: cached.authorization,
             device_id: cached.device_id,
             timestamp: Date.now(),
-            failed: true,
-            error: '账号已被封禁',
-            failure_type: 'banned',
-            isBanned: true,
-            mute_until: bannedCheck.muteUntil
+            failed: false,
+            error: null,
+            failure_type: null,
+            isBanned: false,
+            mute_until: null
           };
           updateAuthCache(authData);
-          logger.warn(`账号 ${maskEmail(acc.email)} 已被封禁，标记为失败`);
+          logger.info(`账号 ${maskEmail(acc.email)} 已解封，标记为正常`);
+        } else {
+          // 仍然被封禁
+          logger.warn(`账号 ${maskEmail(acc.email)} 仍然被封禁`);
         }
       }
     }
