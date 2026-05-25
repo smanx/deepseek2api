@@ -238,9 +238,10 @@ curl -X POST http://localhost:3002/v1/chat/completions \
 ```bash
 # 工具调用模式（默认 0 - 关闭）
 # 0 - 关闭（默认）
-# 1 - DSML格式（ds2api原生方案，封号风险高）
-# 2 - 简化XML格式（推荐，较隐蔽）
-# 3 - JSON格式（兼容性好）
+# 1 - 简化XML格式（推荐，较隐蔽）
+# 2 - JSON格式（兼容性好）
+# 3 - 函数声明格式（最隐蔽，看起来像代码）
+# 4 - DSML格式（ds2api原生方案，封号风险高）
 TOOL_CALL_MODE=2
 ```
 
@@ -249,9 +250,10 @@ TOOL_CALL_MODE=2
 | 方案 | 名称 | 风险等级 | 说明 |
 |------|------|----------|------|
 | 0 | 关闭 | - | 不启用工具调用（默认） |
-| 1 | DSML格式 | 🔴 高 | ds2api原生方案，使用 `<|DSML|tool_calls>` 标记，封号风险高 |
-| 2 | 简化XML格式 | 🟡 中 | 使用简化的 `<tool_calls>` 标记，较隐蔽 |
-| 3 | JSON格式 | 🟢 低 | 使用 JSON 格式，兼容性最好 |
+| 1 | 简化XML格式 | 🟡 中 | 使用简化的 `<tool_calls>` 标记，较隐蔽 |
+| 2 | JSON格式 | 🟢 低 | 使用 JSON 格式，兼容性最好 |
+| 3 | 函数声明格式 | 🟢 低 | 使用函数声明语法 `@TOOL_CALL [name] {params}`，最隐蔽 |
+| 4 | DSML格式 | 🔴 高 | ds2api原生方案，使用 `<|DSML|tool_calls>` 标记，封号风险高 |
 
 ### 工作原理
 
@@ -336,6 +338,36 @@ TOOL_CALL_MODE=2
 
 **简化XML格式（推荐）：**
 ```bash
+curl -X POST http://localhost:3002/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "messages": [{"role": "user", "content": "北京今天天气怎么样？"}],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "获取指定城市的天气信息",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "location": {"type": "string", "description": "城市名称"}
+            },
+            "required": ["location"]
+          }
+        }
+      }
+    ]
+  }'
+```
+
+**函数声明格式（最隐蔽）：**
+```bash
+# 先设置环境变量
+export TOOL_CALL_MODE=4
+
+# 然后发送请求
 curl -X POST http://localhost:3002/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{

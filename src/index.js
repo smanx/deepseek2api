@@ -100,30 +100,12 @@ const CHAT_FORMAT = CHAT_FORMAT_PRESETS[USE_CHAT_FORMAT];
 // ========================================
 // 工具调用格式方案：
 // 0 - 关闭（默认）
-// 1 - DSML格式（ds2api原生方案，封号风险高）
-// 2 - 简化XML格式（推荐，较隐蔽）
-// 3 - JSON格式（兼容性好）
+// 1 - 简化XML格式（推荐，较隐蔽）
+// 2 - JSON格式（兼容性好）
+// 3 - 函数声明格式（最隐蔽，看起来像代码）
+// 4 - DSML格式（ds2api原生方案，封号风险高）
 const TOOL_CALL_PRESETS = [
   null,
-  {
-    name: 'DSML格式',
-    description: 'ds2api原生方案，使用<|DSML|tool_calls>标记',
-    riskLevel: 'high',
-    instruction: `TOOL CALL FORMAT — FOLLOW EXACTLY:
-
-<|DSML|tool_calls>
-  <|DSML|invoke name="TOOL_NAME">
-    <|DSML|parameter name="PARAM_NAME"><![CDATA[VALUE]]></|DSML|parameter>
-  </|DSML|invoke>
-</|DSML|tool_calls>
-
-RULES:
-1) Use the <|DSML|tool_calls> wrapper format.
-2) All string values must use <![CDATA[...]]>.
-3) Do NOT wrap XML in markdown fences.
-4) Do NOT output explanations or internal monologue.
-5) The ONLY valid way to use tools is the <|DSML|tool_calls> block at the end of your response.`
-  },
   {
     name: '简化XML格式',
     description: '使用简化的XML标记，格式更简洁',
@@ -172,6 +154,51 @@ RULES:
 
 Example:
 {"tool_calls":[{"name":"search_web","arguments":{"query":"最新AI新闻"}}]}`
+  },
+  {
+    name: '函数声明格式',
+    description: '使用函数声明语法，看起来像代码',
+    riskLevel: 'low',
+    instruction: `TOOL CALL FORMAT — FOLLOW EXACTLY:
+
+When you need to use a tool, output ONLY the function call declaration at the end of your response:
+
+@TOOL_CALL [TOOL_NAME] {PARAM_NAME: "VALUE", PARAM_NAME: VALUE}
+
+RULES:
+1) Output the @TOOL_CALL line ONLY when you need to use a tool.
+2) The format must be exactly: @TOOL_CALL [tool_name] {params}
+3) Use double quotes for string values.
+4) Do NOT include any other text after the @TOOL_CALL line.
+5) Do NOT output explanations or internal monologue before the function call.
+6) Use the exact parameter names defined in the tool schema.
+7) Put the tool name inside square brackets [].
+8) Put all arguments inside curly braces {} as a JSON-like object.
+
+Example:
+@TOOL_CALL [search_web] {"query": "最新AI新闻"}
+
+Multiple arguments example:
+@TOOL_CALL [get_weather] {"location": "北京", "unit": "celsius"}`
+  },
+  {
+    name: 'DSML格式',
+    description: 'ds2api原生方案，使用<|DSML|tool_calls>标记',
+    riskLevel: 'high',
+    instruction: `TOOL CALL FORMAT — FOLLOW EXACTLY:
+
+<|DSML|tool_calls>
+  <|DSML|invoke name="TOOL_NAME">
+    <|DSML|parameter name="PARAM_NAME"><![CDATA[VALUE]]></|DSML|parameter>
+  </|DSML|invoke>
+</|DSML|tool_calls>
+
+RULES:
+1) Use the <|DSML|tool_calls> wrapper format.
+2) All string values must use <![CDATA[...]]>.
+3) Do NOT wrap XML in markdown fences.
+4) Do NOT output explanations or internal monologue.
+5) The ONLY valid way to use tools is the <|DSML|tool_calls> block at the end of your response.`
   }
 ];
 
@@ -241,11 +268,13 @@ function parseToolCallsFromResponse(text, availableTools) {
   let parsed = null;
   
   if (USE_TOOL_CALL === 1) {
-    parsed = parseDSMLToolCalls(trimmed);
-  } else if (USE_TOOL_CALL === 2) {
     parsed = parseXMLToolCalls(trimmed);
-  } else if (USE_TOOL_CALL === 3) {
+  } else if (USE_TOOL_CALL === 2) {
     parsed = parseJSONToolCalls(trimmed);
+  } else if (USE_TOOL_CALL === 3) {
+    parsed = parseFunctionCallToolCalls(trimmed);
+  } else if (USE_TOOL_CALL === 4) {
+    parsed = parseDSMLToolCalls(trimmed);
   }
   
   if (parsed && parsed.length > 0) {
@@ -312,14 +341,61 @@ function parseXMLToolCalls(text) {
 }
 
 function parseJSONToolCalls(text) {
-  const jsonMatch = text.match(/\{[\s\S]*?"tool_calls"[\s\S]*?\}[\s\S]*?\}/);
-  if (!jsonMatch) {
-    return null;
+  const startIdx = text.indexOf('{"tool_calls"');
+  if (startIdx === -1) {
+    return [];
   }
   
+  const jsonText = text.substring(startIdx);
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  let endIdx = -1;
+  
+  for (let i = 0; i < jsonText.length; i++) {
+    const char = jsonText[i];
+    
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    
+    if (char === '\\' && inString) {
+      escape = true;
+      continue;
+    }
+    
+    if (char === '"') {
+      inString = !inString;
+      continue;
+    }
+    
+    if (inString) {
+      continue;
+    }
+    
+    if (char === '{') {
+      depth++;
+    } else if (char === '}') {
+      depth--;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  
+  if (endIdx === -1) {
+    logger.debug('JSON工具调用解析失败：未找到匹配的结束括号');
+    return [];
+  }
+  
+  const jsonStr = jsonText.substring(0, endIdx + 1);
+  
   try {
-    const parsed = JSON.parse(jsonMatch[0]);
+    const parsed = JSON.parse(jsonStr);
     if (parsed.tool_calls && Array.isArray(parsed.tool_calls)) {
+      logger.debug(`成功解析JSON工具调用，共 ${parsed.tool_calls.length} 个`);
       return parsed.tool_calls.map(call => {
         if (typeof call === 'string') {
           return { name: call, arguments: {} };
@@ -332,9 +408,49 @@ function parseJSONToolCalls(text) {
     }
   } catch (e) {
     logger.debug(`JSON工具调用解析失败: ${e.message}`);
+    logger.debug(`尝试解析的JSON: ${jsonStr.substring(0, 200)}...`);
   }
   
-  return result;
+  return [];
+}
+
+function parseFunctionCallToolCalls(text) {
+  const toolCalls = [];
+  const pattern = /@TOOL_CALL\s+\[([^\]]+)\]\s*\{([^}]*)\}/g;
+  
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const name = match[1].trim();
+    const paramsStr = match[2].trim();
+    
+    const params = {};
+    if (paramsStr) {
+      const paramPattern = /"([^"]+)"\s*:\s*(?: "([^"]*)" | (\d+(?:\.\d+)?) | (true|false) | (null) )/g;
+      let paramMatch;
+      
+      while ((paramMatch = paramPattern.exec(paramsStr)) !== null) {
+        const paramName = paramMatch[1];
+        const stringValue = paramMatch[2];
+        const numberValue = paramMatch[3];
+        const boolValue = paramMatch[4];
+        const nullValue = paramMatch[5];
+        
+        if (stringValue !== undefined) {
+          params[paramName] = stringValue;
+        } else if (numberValue !== undefined) {
+          params[paramName] = parseFloat(numberValue);
+        } else if (boolValue !== undefined) {
+          params[paramName] = boolValue === 'true';
+        } else if (nullValue !== undefined) {
+          params[paramName] = null;
+        }
+      }
+    }
+    
+    toolCalls.push({ name, arguments: params });
+  }
+  
+  return toolCalls;
 }
 
 function formatToolResultForPrompt(toolCallId, toolName, result) {
@@ -1316,10 +1432,15 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
   let toolCallsDetected = [];
   let toolCallStartPattern = '';
   
-  const toolCallPatterns = {
+  const toolCallBlockType = {
+    1: 'xml',  // DSML格式
+    2: 'xml',  // 简化XML格式
+    3: 'json' // JSON格式
+  };
+  
+  const xmlPatterns = {
     1: { start: '<|tool_results>', end: '</|tool_results|>' },
-    2: { start: '<tool_results>', end: '</tool_results>' },
-    3: { start: '{"tool_calls"', end: '}' }
+    2: { start: '<tool_results>', end: '</tool_results>' }
   };
 
   const reader = response.body.getReader();
@@ -1336,6 +1457,8 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
                 logger.debug('========== [流式] 流结束，解析工具调用 ==========');
                 logger.debug('检测到的工具调用块数量:', toolCallsDetected.length);
                 logger.debug('检测到的工具调用块:', toolCallsDetected);
+                logger.debug('缓冲文本长度:', toolCallBuffer.length);
+                logger.debug('缓冲文本:', toolCallBuffer);
                 logger.debug('累积文本长度:', accumulatedText.length);
                 logger.debug('累积文本:', accumulatedText);
                 
@@ -1346,13 +1469,47 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
                     const parsed = parseToolCallsFromResponse(block, customTools);
                     if (parsed && parsed.length > 0) {
                       parsedToolCalls = parsedToolCalls.concat(parsed);
+                      logger.debug(`从检测到的块中解析到 ${parsed.length} 个工具调用`);
                     }
                   }
                 }
                 
                 if (parsedToolCalls.length === 0) {
-                  logger.debug('从累积文本中解析工具调用...');
+                  logger.debug('尝试从缓冲文本中解析工具调用...');
+                  logger.debug('缓冲文本:', toolCallBuffer);
+                  if (toolCallBuffer) {
+                    parsedToolCalls = parseToolCallsFromResponse(toolCallBuffer, customTools);
+                    if (parsedToolCalls && parsedToolCalls.length > 0) {
+                      logger.debug(`从缓冲中解析到 ${parsedToolCalls.length} 个工具调用`);
+                    }
+                  }
+                }
+                
+                if (parsedToolCalls.length === 0) {
+                  logger.debug('尝试从累积文本中解析工具调用...');
                   parsedToolCalls = parseToolCallsFromResponse(accumulatedText, customTools);
+                  if (parsedToolCalls && parsedToolCalls.length > 0) {
+                    logger.debug(`从累积文本中解析到 ${parsedToolCalls.length} 个工具调用`);
+                  }
+                }
+                
+                if (parsedToolCalls.length === 0) {
+                  logger.debug('尝试从原始数据中解析工具调用...');
+                  const rawToolCalls = parseToolCallsFromResponse(rawData, customTools);
+                  if (rawToolCalls && rawToolCalls.length > 0) {
+                    parsedToolCalls = rawToolCalls;
+                    logger.debug(`从原始数据中解析到 ${parsedToolCalls.length} 个工具调用`);
+                  }
+                }
+                
+                if (parsedToolCalls.length === 0 && (inToolCallBlock || toolCallBuffer)) {
+                  logger.debug('仍在工具调用块中或缓冲不为空，尝试从组合文本中解析...');
+                  const combinedText = toolCallBuffer + accumulatedText;
+                  logger.debug('组合文本:', combinedText);
+                  parsedToolCalls = parseToolCallsFromResponse(combinedText, customTools);
+                  if (parsedToolCalls && parsedToolCalls.length > 0) {
+                    logger.debug(`从组合文本中解析到 ${parsedToolCalls.length} 个工具调用`);
+                  }
                 }
                 
                 logger.debug('解析结果:', parsedToolCalls);
@@ -1468,31 +1625,159 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
                     const content = token.content;
                     
                     if (hasToolCallEnabled && customTools && customTools.length > 0) {
-                      toolCallBuffer += content;
+                      const blockType = toolCallBlockType[USE_TOOL_CALL];
                       
-                      const pattern = toolCallPatterns[USE_TOOL_CALL];
-                      if (pattern) {
-                        if (!inToolCallBlock && toolCallBuffer.includes(pattern.start)) {
-                          inToolCallBlock = true;
-                          toolCallStartPattern = pattern.start;
-                          const idx = toolCallBuffer.indexOf(pattern.start);
-                          accumulatedText += toolCallBuffer.substring(0, idx);
-                          toolCallBuffer = toolCallBuffer.substring(idx);
-                          logger.debug('[工具调用检测] 检测到工具调用块开始:', pattern.start);
-                        }
+                      if (blockType === 'xml') {
+                        toolCallBuffer += content;
                         
-                        if (inToolCallBlock && toolCallBuffer.includes(pattern.end)) {
-                          inToolCallBlock = false;
-                          const idx = toolCallBuffer.indexOf(pattern.end) + pattern.end.length;
-                          const blockContent = toolCallBuffer.substring(0, idx);
-                          toolCallBuffer = '';
-                          toolCallsDetected.push(blockContent);
-                          logger.debug('[工具调用检测] 检测到工具调用块结束:', pattern.end);
-                          logger.debug('[工具调用检测] 工具调用块内容:', blockContent);
-                          continue;
+                        const pattern = xmlPatterns[USE_TOOL_CALL];
+                        if (pattern) {
+                          if (!inToolCallBlock && toolCallBuffer.includes(pattern.start)) {
+                            inToolCallBlock = true;
+                            toolCallStartPattern = pattern.start;
+                            const idx = toolCallBuffer.indexOf(pattern.start);
+                            accumulatedText += toolCallBuffer.substring(0, idx);
+                            toolCallBuffer = toolCallBuffer.substring(idx);
+                            logger.debug('[工具调用检测] 检测到工具调用块开始:', pattern.start);
+                          }
+                          
+                          if (inToolCallBlock && toolCallBuffer.includes(pattern.end)) {
+                            inToolCallBlock = false;
+                            const idx = toolCallBuffer.indexOf(pattern.end) + pattern.end.length;
+                            const blockContent = toolCallBuffer.substring(0, idx);
+                            toolCallBuffer = '';
+                            toolCallsDetected.push(blockContent);
+                            logger.debug('[工具调用检测] 检测到工具调用块结束:', pattern.end);
+                            logger.debug('[工具调用检测] 工具调用块内容:', blockContent);
+                            continue;
+                          }
+                          
+                          if (inToolCallBlock) {
+                            continue;
+                          }
+                        }
+                      } else if (blockType === 'json') {
+                        toolCallBuffer += content;
+                        
+                        if (!inToolCallBlock) {
+                          const startIdx = toolCallBuffer.indexOf('{"tool_calls"');
+                          if (startIdx !== -1) {
+                            inToolCallBlock = true;
+                            toolCallStartPattern = '{"tool_calls"';
+                            if (startIdx > 0) {
+                              accumulatedText += toolCallBuffer.substring(0, startIdx);
+                            }
+                            toolCallBuffer = toolCallBuffer.substring(startIdx);
+                            logger.debug('[工具调用检测] 检测到JSON工具调用块开始，缓冲:', toolCallBuffer.substring(0, Math.min(100, toolCallBuffer.length)));
+                          }
                         }
                         
                         if (inToolCallBlock) {
+                          let depth = 0;
+                          let inString = false;
+                          let escape = false;
+                          let endIdx = -1;
+                          
+                          for (let i = 0; i < toolCallBuffer.length; i++) {
+                            const char = toolCallBuffer[i];
+                            
+                            if (escape) {
+                              escape = false;
+                              continue;
+                            }
+                            
+                            if (char === '\\' && inString) {
+                              escape = true;
+                              continue;
+                            }
+                            
+                            if (char === '"') {
+                              inString = !inString;
+                              continue;
+                            }
+                            
+                            if (inString) {
+                              continue;
+                            }
+                            
+                            if (char === '{') {
+                              depth++;
+                            } else if (char === '}') {
+                              depth--;
+                              if (depth === 0) {
+                                endIdx = i;
+                                break;
+                              }
+                            }
+                          }
+                          
+                          if (endIdx !== -1) {
+                            inToolCallBlock = false;
+                            const blockContent = toolCallBuffer.substring(0, endIdx + 1);
+                            toolCallBuffer = toolCallBuffer.substring(endIdx + 1);
+                            if (toolCallBuffer) {
+                              accumulatedText += toolCallBuffer;
+                              toolCallBuffer = '';
+                            }
+                            toolCallsDetected.push(blockContent);
+                            logger.debug('[工具调用检测] 检测到完整JSON工具调用块');
+                            logger.debug('[工具调用检测] JSON工具调用块内容:', blockContent);
+                            continue;
+                          }
+                          
+                          if (toolCallBuffer.length > 5000) {
+                            logger.debug('[工具调用检测] JSON工具调用块过长，强制尝试解析...');
+                            let depth = 0;
+                            let inString = false;
+                            let escape = false;
+                            let endIdx = -1;
+                            
+                            for (let i = 0; i < toolCallBuffer.length; i++) {
+                              const char = toolCallBuffer[i];
+                              
+                              if (escape) {
+                                escape = false;
+                                continue;
+                              }
+                              
+                              if (char === '\\' && inString) {
+                                escape = true;
+                                continue;
+                              }
+                              
+                              if (char === '"') {
+                                inString = !inString;
+                                continue;
+                              }
+                              
+                              if (inString) {
+                                continue;
+                              }
+                              
+                              if (char === '{') {
+                                depth++;
+                              } else if (char === '}') {
+                                depth--;
+                                if (depth === 0) {
+                                  endIdx = i;
+                                  break;
+                                }
+                              }
+                            }
+                            
+                            if (endIdx !== -1) {
+                              inToolCallBlock = false;
+                              const blockContent = toolCallBuffer.substring(0, endIdx + 1);
+                              toolCallBuffer = toolCallBuffer.substring(endIdx + 1);
+                              if (toolCallBuffer) {
+                                accumulatedText += toolCallBuffer;
+                                toolCallBuffer = '';
+                              }
+                              toolCallsDetected.push(blockContent);
+                              logger.debug('[工具调用检测] 强制解析JSON工具调用块');
+                              continue;
+                            }
+                          }
                           continue;
                         }
                       }
