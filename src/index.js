@@ -1676,7 +1676,11 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
                             inToolCallBlock = false;
                             const idx = toolCallBuffer.indexOf(pattern.end) + pattern.end.length;
                             const blockContent = toolCallBuffer.substring(0, idx);
-                            toolCallBuffer = '';
+                            toolCallBuffer = toolCallBuffer.substring(idx);
+                            if (toolCallBuffer) {
+                              accumulatedText += toolCallBuffer;
+                              toolCallBuffer = '';
+                            }
                             toolCallsDetected.push(blockContent);
                             logger.debug('[工具调用检测] 检测到工具调用块结束:', pattern.end);
                             logger.debug('[工具调用检测] 工具调用块内容:', blockContent);
@@ -1886,7 +1890,11 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
                           inToolCallBlock = false;
                           const idx = toolCallBuffer.indexOf(dsmlEndPattern) + dsmlEndPattern.length;
                           const blockContent = toolCallBuffer.substring(0, idx);
-                          toolCallBuffer = '';
+                          toolCallBuffer = toolCallBuffer.substring(idx);
+                          if (toolCallBuffer) {
+                            accumulatedText += toolCallBuffer;
+                            toolCallBuffer = '';
+                          }
                           toolCallsDetected.push(blockContent);
                           logger.debug('[工具调用检测] 检测到DSML工具调用块结束');
                           logger.debug('[工具调用检测] DSML工具调用块内容:', blockContent);
