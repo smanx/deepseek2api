@@ -14,6 +14,27 @@ const {
   isToolCallEnabled, 
   parseToolCallsFromResponse 
 } = require('../utils/tool-calls');
+const {
+  ValidationError,
+  AuthorizationError,
+  AuthenticationError,
+  ServerError,
+  PowValidationError,
+  SessionCreationError,
+  sendErrorResponse,
+  isPowError,
+  isApiError,
+  isEmptyContent
+} = require('../utils/errors');
+const {
+  setAccountHeaders,
+  checkAndUpdateBannedStatus,
+  retryWithNewAccount,
+  retryPowValidation,
+  prepareRequest,
+  shouldRetryRequest,
+  handleStreamErrorEnd
+} = require('../utils/request-helper');
 
 function authenticateApiKey(req, res, next) {
   const apiKeys = getApiKeys();
@@ -28,24 +49,12 @@ function authenticateApiKey(req, res, next) {
     : req.headers['x-api-key']?.trim();
 
   if (!apiKey) {
-    return res.status(401).json({
-      error: {
-        message: 'Missing API key. Please provide Authorization: Bearer <key> or X-API-Key header.',
-        type: 'invalid_request_error',
-        code: 'missing_api_key'
-      }
-    });
+    return sendErrorResponse(res, new AuthorizationError('Missing API key. Please provide Authorization: Bearer <key> or X-API-Key header.'), 'openai');
   }
 
   if (!apiKeys.includes(apiKey)) {
     logger.warn(`无效的 API Key 尝试: ${apiKey.slice(0, 8)}...`);
-    return res.status(401).json({
-      error: {
-        message: 'Invalid API key',
-        type: 'invalid_request_error',
-        code: 'invalid_api_key'
-      }
-    });
+    return sendErrorResponse(res, new AuthorizationError(), 'openai');
   }
 
   next();
@@ -55,32 +64,17 @@ async function handleChatCompletions(req, res) {
   const { messages, model, stream, temperature, max_tokens, reasoning_effort, thinking, web_search_options, tools, ...extraParams } = req.body;
 
   if (!messages || !Array.isArray(messages) || messages.length === 0) {
-    return res.status(400).json({
-      error: {
-        message: 'Missing messages',
-        type: 'invalid_request_error',
-        param: 'messages',
-        code: 'missing_messages'
-      }
-    });
+    return sendErrorResponse(res, new ValidationError('Missing messages', 'messages'), 'openai');
   }
 
   const modelValidation = validateModel(model);
   if (!modelValidation.valid) {
-    return res.status(400).json({
-      error: {
-        message: modelValidation.error,
-        type: 'invalid_request_error',
-        param: 'model',
-        code: 'invalid_model'
-      }
-    });
+    return sendErrorResponse(res, new ValidationError(modelValidation.error, 'model'), 'openai');
   }
 
   const { baseModelId, baseType, thinking: thinkingFromSuffix, search: searchFromSuffix } = parseModelWithSuffix(model);
   
   let thinkingEnabled = thinkingFromSuffix;
-  
   if (extraParams.thinking_enabled !== undefined) {
     thinkingEnabled = !!extraParams.thinking_enabled;
   }
@@ -94,7 +88,6 @@ async function handleChatCompletions(req, res) {
   const includeReasoning = thinkingEnabled;
 
   let searchEnabled = searchFromSuffix;
-  
   if (extraParams.search_enabled !== undefined) {
     searchEnabled = !!extraParams.search_enabled;
   }
@@ -102,6 +95,7 @@ async function handleChatCompletions(req, res) {
     searchEnabled = true;
   }
   
+  let customTools = [];
   if (tools && Array.isArray(tools)) {
     const hasWebSearch = tools.some(tool => 
       tool && (tool.type === 'web_search' || tool.type === 'web_search_preview')
@@ -109,10 +103,6 @@ async function handleChatCompletions(req, res) {
     if (hasWebSearch) {
       searchEnabled = true;
     }
-  }
-  
-  let customTools = [];
-  if (tools && Array.isArray(tools)) {
     customTools = tools.filter(tool => 
       tool && tool.type !== 'web_search' && tool.type !== 'web_search_preview'
     );
@@ -123,33 +113,19 @@ async function handleChatCompletions(req, res) {
 
   const { authData, error } = await authService.ensureAuth();
   if (!authData?.authorization) {
-    return res.status(401).json({
-      error: {
-        message: error || 'Authentication failed',
-        type: 'authentication_error',
-        code: 'auth_failed'
-      }
-    });
+    return sendErrorResponse(res, new AuthenticationError(error || 'Authentication failed'), 'openai');
   }
 
-  const stats = authService.getAccountStats();
-  const accountIndex = authService.getAccountIndex(authData.email);
-  res.setHeader('X-Account-Total', stats.total);
-  res.setHeader('X-Account-Success', stats.successCount);
-  res.setHeader('X-Account-Index', accountIndex >= 0 ? accountIndex : -1);
-  res.setHeader('X-Account-Id', maskEmail(authData.email));
+  await setAccountHeaders(res, authData);
 
-  const chatSessionId = await authService.createChatSession(authData.authorization, authData.email);
-  if (!chatSessionId) {
-    return res.status(500).json({
-      error: {
-        message: 'Failed to create chat session',
-        type: 'server_error',
-        code: 'session_creation_failed'
-      }
-    });
+  let chatSessionId, headers;
+  try {
+    const prepared = await prepareRequest(authData);
+    chatSessionId = prepared.chatSessionId;
+    headers = prepared.headers;
+  } catch (err) {
+    return sendErrorResponse(res, err, 'openai');
   }
-  logger.debug(`创建新会话: ${chatSessionId}`);
 
   const prompt = deepSeekService.processMessages(messages, customTools);
 
@@ -166,13 +142,6 @@ async function handleChatCompletions(req, res) {
 
   logger.debug('DeepSeek请求参数:', JSON.stringify(requestBody, null, 2));
 
-  logger.debug('获取POW...');
-  const powResponse = await authService.getPowChallengeAndSolve(authData.authorization);
-
-  const headers = getDeepSeekHeaders(authData.authorization, {
-    'x-ds-pow-response': powResponse || ''
-  });
-
   try {
     if (stream) {
       await handleStreamRequest(req, res, {
@@ -181,7 +150,8 @@ async function handleChatCompletions(req, res) {
         displayModelId,
         includeReasoning,
         customTools,
-        authData
+        authData,
+        prompt
       });
       return;
     }
@@ -221,62 +191,14 @@ async function handleStreamRequest(req, res, options) {
     return;
   }
   
-  if (result.hasError && !result.headersSent) {
-    if (result.rawData && !result.rawData.includes('INVALID_POW_RESPONSE') && !result.rawData.includes('error')) {
-      logger.warn(`流式请求响应异常，检查账号 ${maskEmail(authData.email)} 是否被封...`);
-      const bannedCheck = await authService.checkAccountBanned(authData.authorization, authData.email);
-      if (bannedCheck.banned) {
-        const authDataToUpdate = authService.getAuthByEmail(authData.email);
-        if (authDataToUpdate) {
-          authDataToUpdate.failed = true;
-          authDataToUpdate.error = '账号已被封禁';
-          authDataToUpdate.failure_type = 'banned';
-          authDataToUpdate.isBanned = true;
-          authDataToUpdate.mute_until = bannedCheck.muteUntil;
-          authService.updateAuthCache(authDataToUpdate);
-        }
-        
-        logger.warn(`账号 ${maskEmail(authData.email)} 已被封禁，尝试使用其他账号重试流式请求...`);
-        const { authData: newAuthData } = await authService.ensureAuth();
-        if (newAuthData?.authorization && newAuthData.email !== authData.email) {
-          const newChatSessionId = await authService.createChatSession(newAuthData.authorization, newAuthData.email);
-          if (newChatSessionId) {
-            requestBody.chat_session_id = newChatSessionId;
-            
-            const newPowResponse = await authService.getPowChallengeAndSolve(newAuthData.authorization);
-            
-            const newHeaders = getDeepSeekHeaders(newAuthData.authorization, {
-              'x-ds-pow-response': newPowResponse || ''
-            });
-            
-            const newStats = authService.getAccountStats();
-            const newAccountIndex = authService.getAccountIndex(newAuthData.email);
-            res.setHeader('X-Account-Total', newStats.total);
-            res.setHeader('X-Account-Success', newStats.successCount);
-            res.setHeader('X-Account-Index', newAccountIndex >= 0 ? newAccountIndex : -1);
-            res.setHeader('X-Account-Id', maskEmail(newAuthData.email));
-            
-            const retryResult = await deepSeekService.makeStreamRequest(
-              requestBody, 
-              newHeaders, 
-              res, 
-              displayModelId, 
-              includeReasoning, 
-              customTools
-            );
-            if (!retryResult.hasError || retryResult.headersSent) {
-              return;
-            }
-          }
-        }
-      }
+  if (shouldRetryRequest(result)) {
+    const retryResult = await handleStreamRetry(req, res, result, options);
+    if (retryResult.success) {
+      return;
     }
     
-    logger.warn('流式请求POW无效，重新获取...');
-    const newPowResponse = await authService.getPowChallengeAndSolve(authData.authorization);
-    if (newPowResponse) {
-      headers['x-ds-pow-response'] = newPowResponse;
-      const retryResult = await deepSeekService.makeStreamRequest(
+    if (retryResult.powRetrySuccess) {
+      const finalResult = await deepSeekService.makeStreamRequest(
         requestBody, 
         headers, 
         res, 
@@ -284,19 +206,40 @@ async function handleStreamRequest(req, res, options) {
         includeReasoning, 
         customTools
       );
-      if (retryResult.hasError && !retryResult.headersSent) {
-        res.writeHead(400, {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          'Connection': 'keep-alive',
-          'Access-Control-Allow-Origin': '*'
-        });
-        res.write(`data: ${JSON.stringify({ error: { message: 'POW验证失败' } })}\n\n`);
-        res.write('data: [DONE]\n\n');
-        res.end();
+      if (shouldRetryRequest(finalResult)) {
+        handleStreamErrorEnd(res, 'openai');
       }
     }
   }
+}
+
+async function handleStreamRetry(req, res, result, options) {
+  const { requestBody, headers, displayModelId, includeReasoning, customTools, authData } = options;
+  
+  if (!isPowError(result.rawData) && !isApiError(result.rawData)) {
+    const isBanned = await checkAndUpdateBannedStatus(authData, result.rawData);
+    
+    if (isBanned) {
+      const newAccount = await retryWithNewAccount(authData, requestBody, res);
+      
+      if (newAccount) {
+        const retryResult = await deepSeekService.makeStreamRequest(
+          requestBody, 
+          newAccount.headers, 
+          res, 
+          displayModelId, 
+          includeReasoning, 
+          customTools
+        );
+        if (!shouldRetryRequest(retryResult) || retryResult.headersSent) {
+          return { success: true };
+        }
+      }
+    }
+  }
+  
+  const powRetrySuccess = await retryPowValidation(authData, headers);
+  return { success: false, powRetrySuccess };
 }
 
 async function handleNonStreamRequest(req, res, options) {
@@ -310,18 +253,16 @@ async function handleNonStreamRequest(req, res, options) {
   logger.debug('回答内容:', cc);
   logger.debug('======================================');
 
-  if (rawData?.includes('INVALID_POW_RESPONSE')) {
-    logger.warn('POW无效，重新获取...');
-    const newPowResponse = await authService.getPowChallengeAndSolve(authData.authorization);
-    if (newPowResponse) {
-      headers['x-ds-pow-response'] = newPowResponse;
+  if (isPowError(rawData)) {
+    const powRetrySuccess = await retryPowValidation(authData, headers);
+    if (powRetrySuccess) {
       try {
         const retry = await deepSeekService.makeRequest(requestBody, headers);
         logger.debug('========== 重试响应 ==========');
         logger.debug('响应长度:', retry.rawData?.length || 0);
         logger.debug('原始数据:', retry.rawData);
         logger.debug('===========================');
-        if (!retry.rawData?.includes('INVALID_POW_RESPONSE')) {
+        if (!isPowError(retry.rawData)) {
           rc = retry.reasoningContent;
           cc = retry.responseContent;
           rawData = retry.rawData;
@@ -335,66 +276,36 @@ async function handleNonStreamRequest(req, res, options) {
   }
 
   const fullContent = cc || rc;
-  if (rawData?.includes('INVALID_POW_RESPONSE') || rawData?.includes('error') || fullContent === '') {
-    if (fullContent === '' && !rawData?.includes('INVALID_POW_RESPONSE') && !rawData?.includes('error')) {
-      logger.warn(`API返回内容为空，检查账号 ${maskEmail(authData.email)} 是否被封...`);
-      const bannedCheck = await authService.checkAccountBanned(authData.authorization, authData.email);
-      if (bannedCheck.banned) {
-        const authDataToUpdate = authService.getAuthByEmail(authData.email);
-        if (authDataToUpdate) {
-          authDataToUpdate.failed = true;
-          authDataToUpdate.error = '账号已被封禁';
-          authDataToUpdate.failure_type = 'banned';
-          authDataToUpdate.isBanned = true;
-          authDataToUpdate.mute_until = bannedCheck.muteUntil;
-          authService.updateAuthCache(authDataToUpdate);
-        }
+  
+  if (isPowError(rawData) || isApiError(rawData) || isEmptyContent(fullContent)) {
+    if (isEmptyContent(fullContent) && !isPowError(rawData) && !isApiError(rawData)) {
+      const isBanned = await checkAndUpdateBannedStatus(authData, rawData);
+      
+      if (isBanned) {
+        const newAccount = await retryWithNewAccount(authData, requestBody, res);
         
-        logger.warn(`账号 ${maskEmail(authData.email)} 已被封禁，尝试使用其他账号重试...`);
-        const { authData: newAuthData } = await authService.ensureAuth();
-        if (newAuthData?.authorization && newAuthData.email !== authData.email) {
-          const newChatSessionId = await authService.createChatSession(newAuthData.authorization, newAuthData.email);
-          if (newChatSessionId) {
-            requestBody.chat_session_id = newChatSessionId;
-            
-            const newPowResponse = await authService.getPowChallengeAndSolve(newAuthData.authorization);
-            
-            const newHeaders = getDeepSeekHeaders(newAuthData.authorization, {
-              'x-ds-pow-response': newPowResponse || ''
+        if (newAccount) {
+          const retry = await deepSeekService.makeRequest(requestBody, newAccount.headers);
+          const newFullContent = retry.responseContent || retry.reasoningContent;
+          if (!isEmptyContent(newFullContent)) {
+            const openAIResponse = buildOpenAIResponse({
+              content: retry.responseContent || '',
+              reasoningContent: includeReasoning ? retry.reasoningContent : null,
+              model: displayModelId,
+              startTime: retry.startTime,
+              prompt,
+              fullContent: newFullContent,
+              customTools
             });
-            
-            const newStats = authService.getAccountStats();
-            const newAccountIndex = authService.getAccountIndex(newAuthData.email);
-            res.setHeader('X-Account-Total', newStats.total);
-            res.setHeader('X-Account-Success', newStats.successCount);
-            res.setHeader('X-Account-Index', newAccountIndex >= 0 ? newAccountIndex : -1);
-            res.setHeader('X-Account-Id', maskEmail(newAuthData.email));
-            
-            const retry = await deepSeekService.makeRequest(requestBody, newHeaders);
-            const newFullContent = retry.responseContent || retry.reasoningContent;
-            if (newFullContent) {
-              const openAIResponse = buildOpenAIResponse({
-                content: retry.responseContent || '',
-                reasoningContent: includeReasoning ? retry.reasoningContent : null,
-                model: displayModelId,
-                startTime: retry.startTime,
-                prompt,
-                fullContent: newFullContent,
-                customTools
-              });
-              return res.json(openAIResponse);
-            }
+            return res.json(openAIResponse);
           }
         }
       }
     }
     
     logger.warn('API返回错误或内容为空，返回错误信息');
-    const errorMessage = rawData?.includes('INVALID_POW_RESPONSE') ? 'POW验证失败' : 'DeepSeek API返回错误';
-    res.status(400).json({
-      error: { message: errorMessage, type: 'invalid_request_error', param: null, code: 'api_error' }
-    });
-    return;
+    const errorMessage = isPowError(rawData) ? 'POW验证失败' : 'DeepSeek API返回错误';
+    return sendErrorResponse(res, new PowValidationError(errorMessage), 'openai');
   }
 
   const openAIResponse = buildOpenAIResponse({
@@ -475,21 +386,24 @@ function handleRequestError(res, error) {
   let errorCode = 'server_error';
   let errorType = 'server_error';
 
-  if (typeof error.response?.data === 'string' && error.response.data.includes('INVALID_POW_RESPONSE')) {
-    errorMessage = 'POW验证失败';
-    errorType = 'invalid_request_error';
-    errorCode = 'invalid_pow_response';
-    statusCode = 400;
-  } else if (errorMessage.includes('Rate Limit')) {
+  if (error instanceof PowValidationError) {
+    errorMessage = error.message;
+    errorType = error.type;
+    errorCode = error.code;
+    statusCode = error.statusCode;
+  } else if (error.message?.includes('Rate Limit')) {
     errorMessage = 'Rate limit reached.';
     errorType = 'rate_limit_error';
     errorCode = 'rate_limit_exceeded';
     statusCode = 429;
   }
 
-  res.status(statusCode).json({
-    error: { message: errorMessage, type: errorType, param: null, code: errorCode }
-  });
+  sendErrorResponse(res, {
+    message: errorMessage,
+    type: errorType,
+    code: errorCode,
+    statusCode
+  }, 'openai');
 }
 
 module.exports = {

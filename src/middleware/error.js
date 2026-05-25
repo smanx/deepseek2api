@@ -1,6 +1,11 @@
 'use strict';
 
 const { logger } = require('../utils/logger');
+const { 
+  AppError, 
+  createOpenAIErrorResponse, 
+  createAnthropicErrorResponse 
+} = require('../utils/errors');
 
 function errorHandler(err, req, res, next) {
   logger.error('Unhandled error:', err);
@@ -14,24 +19,23 @@ function errorHandler(err, req, res, next) {
   const errorType = err.type || 'server_error';
   const message = err.message || 'Internal server error';
   
-  res.status(statusCode).json({
-    error: {
-      message,
-      type: errorType,
-      param: err.param || null,
-      code: errorCode
-    }
+  const errorResponse = createOpenAIErrorResponse({
+    message,
+    type: errorType,
+    code: errorCode,
+    param: err.param || null
   });
+  
+  res.status(statusCode).json(errorResponse);
 }
 
 function notFoundHandler(req, res) {
-  res.status(404).json({
-    error: {
-      message: `Not Found: ${req.method} ${req.path}`,
-      type: 'invalid_request_error',
-      code: 'not_found'
-    }
+  const errorResponse = createOpenAIErrorResponse({
+    message: `Not Found: ${req.method} ${req.path}`,
+    type: 'invalid_request_error',
+    code: 'not_found'
   });
+  res.status(404).json(errorResponse);
 }
 
 function requestLogger(req, res, next) {
@@ -46,19 +50,29 @@ function requestLogger(req, res, next) {
   next();
 }
 
-class AppError extends Error {
-  constructor(message, options = {}) {
-    super(message);
-    this.statusCode = options.statusCode || 500;
-    this.code = options.code || 'internal_error';
-    this.type = options.type || 'server_error';
-    this.param = options.param || null;
+function anthropicErrorHandler(err, req, res, next) {
+  logger.error('Unhandled Anthropic error:', err);
+  
+  if (res.headersSent) {
+    return next(err);
   }
+  
+  const statusCode = err.statusCode || err.status || 500;
+  const errorType = err.type || 'api_error';
+  const message = err.message || 'Internal server error';
+  
+  const errorResponse = createAnthropicErrorResponse({
+    message,
+    type: errorType
+  });
+  
+  res.status(statusCode).json(errorResponse);
 }
 
 module.exports = {
   errorHandler,
   notFoundHandler,
   requestLogger,
+  anthropicErrorHandler,
   AppError
 };
