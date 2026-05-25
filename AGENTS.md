@@ -70,21 +70,44 @@ DEEPSEEK_MODEL_MAPPING={"default":"deepseek-v4-flash,gpt-5.4","expert":"deepseek
 
 ## API 端点
 
+### OpenAI 兼容 API
+
 - **Chat Completions**: `POST http://localhost:{PORT}/v1/chat/completions`
 - **Models**: `GET http://localhost:{PORT}/v1/models`
 - **Health**: `GET http://localhost:{PORT}/health`
+
+### Anthropic 兼容 API
+
+- **Messages**: `POST http://localhost:{PORT}/v1/messages`
+- **Messages (Anthropic路径)**: `POST http://localhost:{PORT}/anthropic/v1/messages`
+- **Models**: `GET http://localhost:{PORT}/anthropic/v1/models`
+- **Count Tokens**: `POST http://localhost:{PORT}/v1/messages/count_tokens`
+
+> Anthropic API 使用 `X-API-Key` 头进行认证，与 OpenAI 的 `Authorization: Bearer` 方式兼容。
 
 ## 默认支持的模型
 
 - `default` - 默认模型
 - `expert` - 专家模型
+- 以及配置的模型映射中的所有模型变体
 
 ## 测试请求示例
+
+### OpenAI 格式
 
 ```bash
 curl -X POST http://localhost:3002/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"default","messages":[{"role":"user","content":"你好"}]}'
+```
+
+### Anthropic 格式
+
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"default","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
 ---
@@ -101,6 +124,172 @@ curl -X POST http://localhost:3002/v1/chat/completions \
 **使用方法：**
 ```bash
 LOG_LEVEL=DEBUG npm run dev
+```
+
+---
+
+## Anthropic API 支持
+
+服务支持 Anthropic Messages API 格式，可以将 Anthropic 请求转换为 DeepSeek 格式处理。
+
+### 请求格式转换
+
+Anthropic 请求会自动转换为内部格式：
+
+- `system` 参数转换为 system role message
+- `messages` 中的 content blocks 转换为对应的 OpenAI 格式
+- `tools` 参数转换为工具调用指令
+
+### 支持的 Content Block 类型
+
+| 类型 | 说明 |
+|------|------|
+| `text` | 文本内容 |
+| `thinking` | 思考内容（assistant role） |
+| `tool_use` | 工具调用（assistant role） |
+| `tool_result` | 工具结果（user role） |
+
+### 思考模式支持
+
+Anthropic API 的 `thinking` 参数会被转换为内部的思考模式：
+
+```json
+{
+  "thinking": {
+    "type": "enabled"
+  }
+}
+```
+
+响应中会包含 `thinking` block：
+
+```json
+{
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "思考内容..."
+    },
+    {
+      "type": "text",
+      "text": "回答内容..."
+    }
+  ]
+}
+```
+
+### 工具调用支持
+
+Anthropic 工具调用格式会被转换为内部格式，响应中的工具调用以 `tool_use` block 返回：
+
+```json
+{
+  "content": [
+    {
+      "type": "tool_use",
+      "id": "toolu_xxx",
+      "name": "get_weather",
+      "input": {
+        "location": "北京"
+      }
+    }
+  ],
+  "stop_reason": "tool_use"
+}
+```
+
+### 工具结果格式
+
+当发送工具结果时，使用 `tool_result` block：
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "北京天气怎么样？"},
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_xxx", "name": "get_weather", "input": {"location": "北京"}}]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_xxx", "content": "晴天，25℃"}]}
+  ]
+}
+```
+
+### 流式响应格式
+
+Anthropic 流式响应使用 SSE 格式，包含以下事件类型：
+
+| 事件类型 | 说明 |
+|----------|------|
+| `message_start` | 消息开始 |
+| `content_block_start` | 内容块开始 |
+| `content_block_delta` | 内容块增量 |
+| `content_block_stop` | 内容块结束 |
+| `message_delta` | 消息增量（包含 stop_reason） |
+| `message_stop` | 消息结束 |
+| `ping` | 心跳 |
+
+### 测试请求示例
+
+**基础请求：**
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "x-api-key: your-api-key" \
+  -d '{
+    "model": "default",
+    "max_tokens": 1024,
+    "messages": [{"role": "user", "content": "你好"}]
+  }'
+```
+
+**带思考模式：**
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "default",
+    "max_tokens": 1024,
+    "thinking": {"type": "enabled"},
+    "messages": [{"role": "user", "content": "解释相对论"}]
+  }'
+```
+
+**带工具调用：**
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "default",
+    "max_tokens": 1024,
+    "tools": [
+      {
+        "name": "get_weather",
+        "description": "获取天气信息",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "location": {"type": "string", "description": "城市名称"}
+          },
+          "required": ["location"]
+        }
+      }
+    ],
+    "messages": [{"role": "user", "content": "北京天气怎么样？"}]
+  }'
+```
+
+**流式请求：**
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "default",
+    "max_tokens": 1024,
+    "stream": true,
+    "messages": [{"role": "user", "content": "你好"}]
+  }'
 ```
 
 ---

@@ -520,6 +520,320 @@ class DeepSeekService {
     return this.messagesPrepare(processedMessages);
   }
   
+  async makeAnthropicStreamRequest(requestBody, headers, res, model, thinkingEnabled, customTools, promptTokenText) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), CONFIG.chat.requestTimeout);
+    
+    logger.debug('========== [Anthropic流式] 发送请求到 DeepSeek ==========');
+    logger.debug('URL:', CONFIG.deepseek.apiUrl);
+    logger.debug('请求体:', JSON.stringify(requestBody, null, 2));
+    logger.debug('=======================================================');
+    
+    const response = await fetch(CONFIG.deepseek.apiUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(requestBody),
+      signal: controller.signal
+    });
+    
+    clearTimeout(timeoutId);
+
+    this.resetState();
+    const startTime = Date.now();
+    const messageID = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let rawData = '';
+    let headersSent = false;
+    let hasContent = false;
+    
+    const toolCallMode = getToolCallMode();
+    const toolSieveState = isToolCallEnabled() && customTools && customTools.length > 0
+      ? createToolSieveState(toolCallMode)
+      : null;
+    
+    let allToolCalls = [];
+    let accumulatedText = '';
+    let accumulatedThinking = '';
+    
+    let nextBlockIndex = 0;
+    let thinkingBlockOpen = false;
+    let thinkingBlockIndex = -1;
+    let textBlockOpen = false;
+    let textBlockIndex = -1;
+    
+    const inputTokens = Math.ceil((promptTokenText || '').length / 4);
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+
+    const self = this;
+
+    function sendAnthropicEvent(eventType, data) {
+      res.write(`event: ${eventType}\n`);
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    }
+
+    function sendMessageStart() {
+      sendAnthropicEvent('message_start', {
+        type: 'message_start',
+        message: {
+          id: messageID,
+          type: 'message',
+          role: 'assistant',
+          model: model,
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: {
+            input_tokens: inputTokens,
+            output_tokens: 0
+          }
+        }
+      });
+    }
+
+    function sendContentBlockStart(index, blockType, blockData) {
+      sendAnthropicEvent('content_block_start', {
+        type: 'content_block_start',
+        index: index,
+        content_block: {
+          type: blockType,
+          ...blockData
+        }
+      });
+    }
+
+    function sendContentBlockDelta(index, deltaType, deltaData) {
+      sendAnthropicEvent('content_block_delta', {
+        type: 'content_block_delta',
+        index: index,
+        delta: {
+          type: deltaType,
+          ...deltaData
+        }
+      });
+    }
+
+    function sendContentBlockStop(index) {
+      sendAnthropicEvent('content_block_stop', {
+        type: 'content_block_stop',
+        index: index
+      });
+    }
+
+    function sendToolUseBlock(index, toolCall) {
+      sendContentBlockStart(index, 'tool_use', {
+        id: `toolu_${Date.now()}_${index}`,
+        name: toolCall.name,
+        input: {}
+      });
+      sendContentBlockDelta(index, 'input_json_delta', {
+        partial_json: JSON.stringify(toolCall.arguments || {})
+      });
+      sendContentBlockStop(index);
+    }
+
+    function closeThinkingBlock() {
+      if (thinkingBlockOpen) {
+        sendContentBlockStop(thinkingBlockIndex);
+        thinkingBlockOpen = false;
+      }
+    }
+
+    function closeTextBlock() {
+      if (textBlockOpen) {
+        sendContentBlockStop(textBlockIndex);
+        textBlockOpen = false;
+      }
+    }
+
+    function sendTextDelta(text) {
+      closeThinkingBlock();
+      if (!textBlockOpen) {
+        textBlockIndex = nextBlockIndex;
+        nextBlockIndex++;
+        sendContentBlockStart(textBlockIndex, 'text', { text: '' });
+        textBlockOpen = true;
+      }
+      sendContentBlockDelta(textBlockIndex, 'text_delta', { text: text });
+    }
+
+    function sendThinkingDelta(text) {
+      if (!thinkingEnabled) return;
+      closeTextBlock();
+      if (!thinkingBlockOpen) {
+        thinkingBlockIndex = nextBlockIndex;
+        nextBlockIndex++;
+        sendContentBlockStart(thinkingBlockIndex, 'thinking', { thinking: '' });
+        thinkingBlockOpen = true;
+      }
+      sendContentBlockDelta(thinkingBlockIndex, 'thinking_delta', { thinking: text });
+    }
+
+    function sendPing() {
+      sendAnthropicEvent('ping', { type: 'ping' });
+    }
+
+    function sendError(message) {
+      sendAnthropicEvent('error', {
+        type: 'error',
+        error: {
+          type: 'api_error',
+          message: message
+        }
+      });
+    }
+
+    function finalize(stopReason, outputTokens) {
+      closeThinkingBlock();
+      closeTextBlock();
+      
+      if (allToolCalls.length > 0) {
+        for (let i = 0; i < allToolCalls.length; i++) {
+          const tc = allToolCalls[i];
+          const idx = nextBlockIndex;
+          nextBlockIndex++;
+          sendToolUseBlock(idx, tc);
+        }
+        stopReason = 'tool_use';
+      }
+      
+      sendAnthropicEvent('message_delta', {
+        type: 'message_delta',
+        delta: {
+          stop_reason: stopReason,
+          stop_sequence: null
+        },
+        usage: {
+          output_tokens: outputTokens
+        }
+      });
+      
+      sendAnthropicEvent('message_stop', { type: 'message_stop' });
+    }
+
+    return new Promise((resolve, reject) => {
+      const processChunk = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              if (headersSent) {
+                if (toolSieveState) {
+                  const flushEvents = flushToolSieve(toolSieveState, customTools);
+                  for (const event of flushEvents) {
+                    if (event.type === 'text' && event.text) {
+                      accumulatedText += event.text;
+                      sendTextDelta(event.text);
+                    } else if (event.type === 'tool_calls' && event.calls) {
+                      allToolCalls = allToolCalls.concat(event.calls);
+                    }
+                  }
+                }
+                
+                logger.debug('========== [Anthropic流式] 流结束 ==========');
+                logger.debug('累积文本:', accumulatedText);
+                logger.debug('累积思考:', accumulatedThinking);
+                logger.debug('工具调用数量:', allToolCalls.length);
+                logger.debug('============================================');
+                
+                const outputTokens = Math.ceil((accumulatedText.length + accumulatedThinking.length) / 4);
+                const stopReason = allToolCalls.length > 0 ? 'tool_use' : 'end_turn';
+                finalize(stopReason, outputTokens);
+                res.end();
+                resolve({ rawData, accumulatedText, accumulatedThinking, hasError: false, headersSent, toolCalls: allToolCalls });
+              } else if (!hasContent) {
+                resolve({ rawData, accumulatedText, accumulatedThinking, hasError: true, headersSent: false });
+              } else {
+                resolve({ rawData, accumulatedText, accumulatedThinking, hasError: false, headersSent });
+              }
+              return;
+            }
+            
+            const chunkStr = decoder.decode(value, { stream: true });
+            rawData += chunkStr;
+
+            if (rawData.includes('INVALID_POW_RESPONSE') || rawData.includes('"code":40301')) {
+              resolve({ rawData, accumulatedText, accumulatedThinking, hasError: true, headersSent: false });
+              return;
+            }
+
+            if (!headersSent) {
+              res.writeHead(200, {
+                'Content-Type': 'text/event-stream',
+                'Cache-Control': 'no-cache',
+                'Connection': 'keep-alive',
+                'X-Accel-Buffering': 'no'
+              });
+              headersSent = true;
+              sendMessageStart();
+            }
+
+            const lines = chunkStr.split('\n');
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                const dataStr = line.slice(6).trim();
+                if (dataStr === '' || dataStr === '[DONE]') continue;
+
+                try {
+                  const data = JSON.parse(dataStr);
+                  const tokens = self.parseStreamTokens(data);
+                  
+                  for (const token of tokens) {
+                    if (token.content && token.content.trim() !== '') {
+                      hasContent = true;
+                      const content = token.content;
+                      const isReasoning = token.type === 'THINK';
+                      
+                      if (toolSieveState) {
+                        const events = processToolSieveChunk(toolSieveState, content, customTools);
+                        
+                        for (const event of events) {
+                          if (event.type === 'text' && event.text) {
+                            if (isReasoning) {
+                              accumulatedThinking += event.text;
+                              sendThinkingDelta(event.text);
+                            } else {
+                              accumulatedText += event.text;
+                              sendTextDelta(event.text);
+                            }
+                          } else if (event.type === 'tool_calls' && event.calls) {
+                            allToolCalls = allToolCalls.concat(event.calls);
+                          }
+                        }
+                      } else {
+                        if (isReasoning) {
+                          accumulatedThinking += content;
+                          sendThinkingDelta(content);
+                        } else {
+                          accumulatedText += content;
+                          sendTextDelta(content);
+                        }
+                      }
+                    }
+                  }
+                } catch (e) {}
+              }
+            }
+          }
+        } catch (err) {
+          logger.debug('========== [Anthropic流式] 客户端终止或发生错误 ==========');
+          logger.debug('错误类型:', err.name || 'Unknown');
+          logger.debug('错误信息:', err.message);
+          logger.debug('已发送响应头:', headersSent);
+          logger.debug('=============================================================');
+          
+          if (headersSent) {
+            sendError(err.message);
+            res.end();
+          }
+          reject(err);
+        }
+      };
+      
+      processChunk();
+    });
+  }
+  
   buildRequestBody(options) {
     const {
       chatSessionId,

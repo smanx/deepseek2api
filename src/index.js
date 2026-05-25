@@ -8,6 +8,12 @@ const { CONFIG, loadApiKeys, loadModelConfig, getAvailableModels } = require('./
 const { authService } = require('./services/auth');
 const { authenticateApiKey, handleChatCompletions } = require('./routes/chat');
 const { handleModels, handleHealth, handleHealthDetail } = require('./routes/models');
+const { 
+  authenticateAnthropicApiKey, 
+  handleAnthropicMessages, 
+  handleAnthropicModels,
+  handleAnthropicCountTokens 
+} = require('./routes/anthropic');
 const { errorHandler, notFoundHandler, requestLogger } = require('./middleware/error');
 const { initToolCallMode } = require('./utils/tool-calls');
 const { loadPowWasm } = require('./pow_wasm');
@@ -49,13 +55,23 @@ async function startServer() {
   app.get('/health', handleHealth);
   app.get('/health/detail', handleHealthDetail);
   
+  app.post('/v1/messages', authenticateAnthropicApiKey, handleAnthropicMessages);
+  app.post('/anthropic/v1/messages', authenticateAnthropicApiKey, handleAnthropicMessages);
+  app.post('/messages', authenticateAnthropicApiKey, handleAnthropicMessages);
+  app.get('/anthropic/v1/models', authenticateAnthropicApiKey, handleAnthropicModels);
+  app.post('/v1/messages/count_tokens', authenticateAnthropicApiKey, handleAnthropicCountTokens);
+  app.post('/anthropic/v1/messages/count_tokens', authenticateAnthropicApiKey, handleAnthropicCountTokens);
+  app.post('/messages/count_tokens', authenticateAnthropicApiKey, handleAnthropicCountTokens);
+  
   app.use(notFoundHandler);
   app.use(errorHandler);
 
   app.listen(CONFIG.port, () => {
     logger.info(`DeepSeek to OpenAI API server running on port ${CONFIG.port}`);
-    logger.info(`Chat: http://localhost:${CONFIG.port}/v1/chat/completions`);
-    logger.info(`Models: http://localhost:${CONFIG.port}/v1/models`);
+    logger.info(`OpenAI Chat: http://localhost:${CONFIG.port}/v1/chat/completions`);
+    logger.info(`OpenAI Models: http://localhost:${CONFIG.port}/v1/models`);
+    logger.info(`Anthropic Messages: http://localhost:${CONFIG.port}/v1/messages`);
+    logger.info(`Anthropic Models: http://localhost:${CONFIG.port}/anthropic/v1/models`);
     logger.info(`Health: http://localhost:${CONFIG.port}/health`);
     
     startUnbanCheckTimer();
