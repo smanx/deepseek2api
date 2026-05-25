@@ -1,5 +1,4 @@
 const express = require('express');
-const axios = require('axios');
 const cors = require('cors');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -449,10 +448,16 @@ async function loadAccounts() {
     if (accountsUrl) {
       try {
         logger.info(`从远程获取账号配置: ${accountsUrl}`);
-        const response = await axios.get(accountsUrl, { timeout: 10000 });
-        if (response.data) {
-          accountsStr = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
-          logger.info('远程账号配置获取成功');
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
+        const response = await fetch(accountsUrl, { signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (response.ok) {
+          const data = await response.json();
+          if (data) {
+            accountsStr = typeof data === 'string' ? data : JSON.stringify(data);
+            logger.info('远程账号配置获取成功');
+          }
         }
       } catch (error) {
         logger.error(`远程获取账号配置失败: ${error.message}`);
@@ -514,7 +519,8 @@ function generateDeviceId() {
 
 async function checkAccountBanned(authorization, email) {
   try {
-    const response = await axios.get('https://chat.deepseek.com/api/v0/users/current', {
+    const response = await fetch('https://chat.deepseek.com/api/v0/users/current', {
+      method: 'GET',
       headers: {
         'Host': 'chat.deepseek.com',
         'User-Agent': 'DeepSeek/1.0.13 Android/35',
@@ -528,8 +534,9 @@ async function checkAccountBanned(authorization, email) {
       }
     });
 
-    const isMuted = response.data?.data?.biz_data?.chat?.is_muted === 1;
-    const muteUntil = response.data?.data?.biz_data?.chat?.mute_until;
+    const data = await response.json();
+    const isMuted = data?.data?.biz_data?.chat?.is_muted === 1;
+    const muteUntil = data?.data?.biz_data?.chat?.mute_until;
     
     if (isMuted) {
       logger.warn(`账号 ${maskEmail(email)} 已被封禁 (is_muted: 1, mute_until: ${muteUntil})`);
@@ -549,14 +556,8 @@ async function login(email, password) {
 
     logger.info(`正在登录 ${maskEmail(email)}...`);
 
-    const response = await axios.post(LOGIN_URL, {
-      email: email,
-      mobile: '',
-      password: password,
-      area_code: '',
-      device_id: deviceId,
-      os: 'android'
-    }, {
+    const response = await fetch(LOGIN_URL, {
+      method: 'POST',
       headers: {
         'Host': 'chat.deepseek.com',
         'User-Agent': 'DeepSeek/1.0.13 Android/35',
@@ -567,18 +568,27 @@ async function login(email, password) {
         'x-client-version': '2.0.13',
         'x-client-locale': 'zh_CN',
         'accept-charset': 'UTF-8'
-      }
+      },
+      body: JSON.stringify({
+        email: email,
+        mobile: '',
+        password: password,
+        area_code: '',
+        device_id: deviceId,
+        os: 'android'
+      })
     });
 
+    const data = await response.json();
+
     let token = null;
-    if (response.data?.data?.biz_data?.user?.token) {
-      token = response.data.data.biz_data.user.token;
-    } else if (response.data?.data?.biz_data?.token) {
-      token = response.data.data.biz_data.token;
+    if (data?.data?.biz_data?.user?.token) {
+      token = data.data.biz_data.user.token;
+    } else if (data?.data?.biz_data?.token) {
+      token = data.data.biz_data.token;
     }
 
     if (token) {
-      // 登录成功后立即检查账号是否被封
       const bannedCheck = await checkAccountBanned(token, email);
       if (bannedCheck.banned) {
         return {
@@ -587,7 +597,7 @@ async function login(email, password) {
           error: '账号已被封禁',
           isBanned: true,
           mute_until: bannedCheck.muteUntil,
-          authorization: token, // 保存token，虽然账号被封但缓存中可能需要
+          authorization: token,
           device_id: deviceId
         };
       }
@@ -600,8 +610,7 @@ async function login(email, password) {
       };
     }
     
-    // 登录失败，返回错误信息
-    const errorMsg = response.data?.msg || response.data?.data?.biz_msg  || response.data?.message || '未知错误';
+    const errorMsg = data?.msg || data?.data?.biz_msg  || data?.message || '未知错误';
     return {
       success: false,
       email: email,
@@ -610,7 +619,7 @@ async function login(email, password) {
       mute_until: null
     };
   } catch (error) {
-    const errorMsg = error.response?.data?.msg || error.response?.data?.message || error.message;
+    const errorMsg = error.message;
     logger.error(`登录 ${maskEmail(email)} 失败:`, errorMsg);
     return {
       success: false,
@@ -637,12 +646,17 @@ async function createPowChallenge(authToken) {
       'authorization': `Bearer ${authToken}`
     };
 
-    const response = await axios.post(POW_CHALLENGE_URL, {
-      target_path: '/api/v0/chat/completion'
-    }, { headers });
+    const response = await fetch(POW_CHALLENGE_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        target_path: '/api/v0/chat/completion'
+      })
+    });
 
-    if (response.data?.data?.biz_data?.challenge) {
-      return response.data.data.biz_data.challenge;
+    const data = await response.json();
+    if (data?.data?.biz_data?.challenge) {
+      return data.data.biz_data.challenge;
     }
     return null;
   } catch (error) {
@@ -865,11 +879,17 @@ function parseStreamTokens(obj) {
 }
 
 async function makeDeepSeekRequest(requestBody, headers) {
-  const response = await axios.post(DEEPSEEK_API_URL, requestBody, {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 120000);
+  
+  const response = await fetch(DEEPSEEK_API_URL, {
+    method: 'POST',
     headers,
-    responseType: 'stream',
-    timeout: 120000
+    body: JSON.stringify(requestBody),
+    signal: controller.signal
   });
+  
+  clearTimeout(timeoutId);
 
   activeType = null;
   reasoningContent = '';
@@ -877,26 +897,37 @@ async function makeDeepSeekRequest(requestBody, headers) {
   const startTime = Date.now();
   let rawData = '';
 
-  await new Promise((resolve, reject) => {
-    response.data.on('data', (chunk) => {
-      const chunkStr = chunk.toString();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      
+      const chunkStr = decoder.decode(value, { stream: true });
       rawData += chunkStr;
       extractContentFromSSE(chunkStr);
-    });
-
-    response.data.on('end', resolve);
-    response.data.on('error', reject);
-  });
+    }
+  } catch (error) {
+    logger.error('Stream reading error:', error.message);
+  }
 
   return { reasoningContent, responseContent, startTime, rawData };
 }
 
 async function makeDeepSeekStreamRequest(requestBody, headers, res, model, includeReasoning) {
-  const response = await axios.post(DEEPSEEK_API_URL, requestBody, {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 120000);
+  
+  const response = await fetch(DEEPSEEK_API_URL, {
+    method: 'POST',
     headers,
-    responseType: 'stream',
-    timeout: 120000
+    body: JSON.stringify(requestBody),
+    signal: controller.signal
   });
+  
+  clearTimeout(timeoutId);
 
   activeType = null;
   const startTime = Date.now();
@@ -905,104 +936,109 @@ async function makeDeepSeekStreamRequest(requestBody, headers, res, model, inclu
   let headersSent = false;
   let hasContent = false;
 
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+
   return new Promise((resolve, reject) => {
-    response.data.on('data', (chunk) => {
-      const chunkStr = chunk.toString();
-      rawData += chunkStr;
-
-      // 检测错误，但不发送响应
-      if (rawData.includes('INVALID_POW_RESPONSE') || rawData.includes('"code":40301')) {
-        resolve({ rawData, hasError: true, headersSent: false });
-        return;
-      }
-
-      // 首次发送数据时设置响应头
-      if (!headersSent) {
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          'Connection': 'keep-alive',
-          'Access-Control-Allow-Origin': '*'
-        });
-        headersSent = true;
-      }
-
-      const lines = chunkStr.split('\n');
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const dataStr = line.slice(6).trim();
-          if (dataStr === '' || dataStr === '[DONE]') continue;
-
-          try {
-            const data = JSON.parse(dataStr);
-            const tokens = parseStreamTokens(data);
-            
-            // 检查是否有实际内容
-            for (const token of tokens) {
-              if (token.content && token.content.trim() !== '') {
-                hasContent = true;
-              }
-            }
-
-            for (const token of tokens) {
-              const isReasoning = token.type === 'THINK';
-              const delta = firstChunk 
-                ? { role: 'assistant', content: token.content }
-                : { content: token.content };
-              
-              if (includeReasoning && isReasoning) {
-                delta.reasoning_content = token.content;
-                delta.content = '';
-              }
-              
-              const chunkData = {
+    const processChunk = async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            if (headersSent) {
+              const finishData = {
                 id: `chatcmpl-${generateUUID()}`,
                 object: 'chat.completion.chunk',
                 created: Math.floor(startTime / 1000),
                 model: model || 'deepseek-chat',
-                choices: [{
-                  index: 0,
-                  delta: delta,
-                  finish_reason: null
-                }]
+                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
               };
-              firstChunk = false;
-              res.write(`data: ${JSON.stringify(chunkData)}\n\n`);
+              res.write(`data: ${JSON.stringify(finishData)}\n\n`);
+              res.write('data: [DONE]\n\n');
+              res.end();
+              resolve({ rawData, hasError: false, headersSent });
+            } else if (!hasContent) {
+              resolve({ rawData, hasError: true, headersSent: false });
+            } else {
+              resolve({ rawData, hasError: false, headersSent });
             }
-          } catch (e) {
-            // 忽略解析错误
+            return;
+          }
+          
+          const chunkStr = decoder.decode(value, { stream: true });
+          rawData += chunkStr;
+
+          if (rawData.includes('INVALID_POW_RESPONSE') || rawData.includes('"code":40301')) {
+            resolve({ rawData, hasError: true, headersSent: false });
+            return;
+          }
+
+          if (!headersSent) {
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream',
+              'Cache-Control': 'no-cache',
+              'Connection': 'keep-alive',
+              'Access-Control-Allow-Origin': '*'
+            });
+            headersSent = true;
+          }
+
+          const lines = chunkStr.split('\n');
+          for (const line of lines) {
+            if (line.startsWith('data: ')) {
+              const dataStr = line.slice(6).trim();
+              if (dataStr === '' || dataStr === '[DONE]') continue;
+
+              try {
+                const data = JSON.parse(dataStr);
+                const tokens = parseStreamTokens(data);
+                
+                for (const token of tokens) {
+                  if (token.content && token.content.trim() !== '') {
+                    hasContent = true;
+                  }
+                }
+
+                for (const token of tokens) {
+                  const isReasoning = token.type === 'THINK';
+                  const delta = firstChunk 
+                    ? { role: 'assistant', content: token.content }
+                    : { content: token.content };
+                  
+                  if (includeReasoning && isReasoning) {
+                    delta.reasoning_content = token.content;
+                    delta.content = '';
+                  }
+                  
+                  const chunkData = {
+                    id: `chatcmpl-${generateUUID()}`,
+                    object: 'chat.completion.chunk',
+                    created: Math.floor(startTime / 1000),
+                    model: model || 'deepseek-chat',
+                    choices: [{
+                      index: 0,
+                      delta: delta,
+                      finish_reason: null
+                    }]
+                  };
+                  firstChunk = false;
+                  res.write(`data: ${JSON.stringify(chunkData)}\n\n`);
+                }
+              } catch (e) {
+                // 忽略解析错误
+              }
+            }
           }
         }
+      } catch (err) {
+        if (headersSent) {
+          res.end();
+        }
+        reject(err);
       }
-    });
-
-    response.data.on('end', () => {
-      if (headersSent) {
-        const finishData = {
-          id: `chatcmpl-${generateUUID()}`,
-          object: 'chat.completion.chunk',
-          created: Math.floor(startTime / 1000),
-          model: model || 'deepseek-chat',
-          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
-        };
-        res.write(`data: ${JSON.stringify(finishData)}\n\n`);
-        res.write('data: [DONE]\n\n');
-        res.end();
-        resolve({ rawData, hasError: false, headersSent });
-      } else if (!hasContent) {
-        // 如果没有发送任何内容，标记为有错误
-        resolve({ rawData, hasError: true, headersSent: false });
-      } else {
-        resolve({ rawData, hasError: false, headersSent });
-      }
-    });
-
-    response.data.on('error', (err) => {
-      if (headersSent) {
-        res.end();
-      }
-      reject(err);
-    });
+    };
+    
+    processChunk();
   });
 }
 
@@ -1159,9 +1195,11 @@ async function loginAndCache(account) {
 async function createChatSession(authorization, email) {
   try {
     logger.debug(`创建会话请求... (账号: ${maskEmail(email)})`);
-    const response = await axios({
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    
+    const response = await fetch('https://chat.deepseek.com/api/v0/chat_session/create', {
       method: 'POST',
-      url: 'https://chat.deepseek.com/api/v0/chat_session/create',
       headers: {
         'Host': 'chat.deepseek.com',
         'User-Agent': 'DeepSeek/1.0.13 Android/35',
@@ -1174,20 +1212,20 @@ async function createChatSession(authorization, email) {
         'accept-charset': 'UTF-8',
         'authorization': `Bearer ${authorization}`
       },
-      data: { agent: 'chat' },
-      timeout: 30000
+      body: JSON.stringify({ agent: 'chat' }),
+      signal: controller.signal
     });
-
-    logger.debug('创建会话响应:', JSON.stringify(response.data, null, 2));
     
-    // 尝试两种响应格式：Android客户端格式和Web客户端格式
+    clearTimeout(timeoutId);
+    
+    const data = await response.json();
+    logger.debug('创建会话响应:', JSON.stringify(data, null, 2));
+    
     let sessionId = null;
-    if (response.data?.code === 0) {
-      // Android客户端格式: biz_data.chat_session.id
-      sessionId = response.data?.data?.biz_data?.chat_session?.id;
-      // Web客户端格式: biz_data.id
+    if (data?.code === 0) {
+      sessionId = data?.data?.biz_data?.chat_session?.id;
       if (!sessionId) {
-        sessionId = response.data?.data?.biz_data?.id;
+        sessionId = data?.data?.biz_data?.id;
       }
     }
     
@@ -1199,9 +1237,6 @@ async function createChatSession(authorization, email) {
     return null;
   } catch (error) {
     logger.error(`创建会话失败 (账号: ${maskEmail(email)}):`, error.message);
-    if (error.response) {
-      logger.debug('响应数据:', JSON.stringify(error.response.data, null, 2));
-    }
     return null;
   }
 }
