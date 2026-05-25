@@ -5,12 +5,14 @@
 ## 功能特性
 
 - ✅ 完全兼容 OpenAI Chat Completions API 格式
+- ✅ 完全兼容 Anthropic Messages API 格式
 - ✅ 支持流式响应 (SSE)
 - ✅ 支持多轮对话（自动保持上下文）
 - ✅ 支持多账号配置与随机负载均衡
 - ✅ 支持 OpenAI 兼容的 API Key 验证
 - ✅ 支持 OpenAI 兼容的思考模式（reasoning_effort / thinking）
 - ✅ 支持 OpenAI 兼容的网络搜索（web_search_options / tools）
+- ✅ 支持工具调用功能
 - ✅ 自动 POW 验证
 - ✅ 可配置模型映射
 - ✅ 可配置日志等级
@@ -57,6 +59,9 @@ DEEPSEEK_MODEL_TYPES=["default","expert"]
 DEEPSEEK_MODEL_MAPPING={"default":"deepseek-v4-flash","expert":"deepseek-v4-pro"}
 # 或多个映射（逗号分隔，随机选择）
 DEEPSEEK_MODEL_MAPPING={"default":"deepseek-v4-flash,gpt-5.4","expert":"deepseek-v4-pro"}
+
+# 工具调用模式（可选，默认关闭）
+TOOL_CALL_MODE=0
 ```
 
 ### 启动服务
@@ -124,15 +129,28 @@ docker-compose up -d
 
 ## API 端点
 
+### OpenAI 兼容 API
+
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/v1/chat/completions` | POST | 聊天补全接口 |
 | `/v1/models` | GET | 获取可用模型列表 |
 | `/health` | GET | 健康检查 |
 
+### Anthropic 兼容 API
+
+| 端点 | 方法 | 说明 |
+|------|------|------|
+| `/v1/messages` | POST | Anthropic Messages 接口 |
+| `/anthropic/v1/messages` | POST | Anthropic Messages 接口（原生路径） |
+| `/anthropic/v1/models` | GET | 获取可用模型列表 |
+| `/v1/messages/count_tokens` | POST | 计算 token 数量 |
+
+> Anthropic API 使用 `X-API-Key` 头进行认证，与 OpenAI 的 `Authorization: Bearer` 方式兼容。
+
 ## 使用示例
 
-### 非流式请求
+### OpenAI 格式 - 非流式请求
 
 ```bash
 curl -X POST http://localhost:3002/v1/chat/completions \
@@ -146,7 +164,7 @@ curl -X POST http://localhost:3002/v1/chat/completions \
   }'
 ```
 
-### 流式请求
+### OpenAI 格式 - 流式请求
 
 ```bash
 curl -X POST http://localhost:3002/v1/chat/completions \
@@ -162,6 +180,48 @@ curl -X POST http://localhost:3002/v1/chat/completions \
 ```
 
 > 如果未配置 `API_KEYS`，则不需要 `Authorization` 头。
+
+### Anthropic 格式 - 基础请求
+
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "x-api-key: your-api-key" \
+  -d '{
+    "model": "default",
+    "max_tokens": 1024,
+    "messages": [{"role": "user", "content": "你好"}]
+  }'
+```
+
+### Anthropic 格式 - 带思考模式
+
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "default",
+    "max_tokens": 1024,
+    "thinking": {"type": "enabled"},
+    "messages": [{"role": "user", "content": "解释相对论"}]
+  }'
+```
+
+### Anthropic 格式 - 流式请求
+
+```bash
+curl -X POST http://localhost:3002/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "default",
+    "max_tokens": 1024,
+    "stream": true,
+    "messages": [{"role": "user", "content": "你好"}]
+  }'
+```
 
 ### 使用 OpenAI SDK
 
@@ -202,6 +262,7 @@ for await (const chunk of response) {
 | `DEEPSEEK_ACCOUNTS_URL` | 远程获取账号列表的 URL（优先级高于 DEEPSEEK_ACCOUNTS） | 无 |
 | `DEEPSEEK_MODEL_TYPES` | 可用模型类型列表 | `["default", "expert"]` |
 | `DEEPSEEK_MODEL_MAPPING` | 模型类型到模型 ID 的映射 | `{}` |
+| `TOOL_CALL_MODE` | 工具调用模式 (0=关闭, 1=开启) | `0`（关闭） |
 
 ## 注意事项
 
@@ -209,6 +270,7 @@ for await (const chunk of response) {
 2. 启动时会验证所有账号并清除旧缓存
 3. 多账号会随机负载均衡
 4. 建议在生产环境中使用 HTTPS
+5. 该项目可能导致账号被封禁，请谨慎使用
 
 ## 响应头说明
 
@@ -295,7 +357,7 @@ curl -X POST http://localhost:3002/v1/chat/completions \
 | `reasoning_effort` | `low`, `medium`, `high`, `max` | 思考强度，设置后自动启用思考模式 |
 | `thinking.type` | `enabled`, `disabled` | 思考模式开关 |
 
-### 响应格式
+### OpenAI 响应格式
 
 启用思考模式后，响应中会包含 `reasoning_content` 字段：
 
@@ -312,6 +374,25 @@ curl -X POST http://localhost:3002/v1/chat/completions \
     },
     "finish_reason": "stop"
   }]
+}
+```
+
+### Anthropic 响应格式
+
+Anthropic API 响应中会包含 `thinking` block：
+
+```json
+{
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "思考内容..."
+    },
+    {
+      "type": "text",
+      "text": "回答内容..."
+    }
+  ]
 }
 ```
 
@@ -387,6 +468,122 @@ curl -X POST http://localhost:3002/v1/chat/completions \
     "web_search_options": {}
   }'
 ```
+
+## Anthropic API 支持
+
+服务支持 Anthropic Messages API 格式，可以将 Anthropic 请求转换为 DeepSeek 格式处理。
+
+### 请求格式转换
+
+Anthropic 请求会自动转换为内部格式：
+
+- `system` 参数转换为 system role message
+- `messages` 中的 content blocks 转换为对应的 OpenAI 格式
+- `tools` 参数转换为工具调用指令
+
+### 支持的 Content Block 类型
+
+| 类型 | 说明 |
+|------|------|
+| `text` | 文本内容 |
+| `thinking` | 思考内容（assistant role） |
+| `tool_use` | 工具调用（assistant role） |
+| `tool_result` | 工具结果（user role） |
+
+### 流式响应格式
+
+Anthropic 流式响应使用 SSE 格式，包含以下事件类型：
+
+| 事件类型 | 说明 |
+|----------|------|
+| `message_start` | 消息开始 |
+| `content_block_start` | 内容块开始 |
+| `content_block_delta` | 内容块增量 |
+| `content_block_stop` | 内容块结束 |
+| `message_delta` | 消息增量（包含 stop_reason） |
+| `message_stop` | 消息结束 |
+| `ping` | 心跳 |
+
+## POW 验证机制
+
+### 工作流程
+
+1. **每次请求都重新获取 POW**：不缓存 POW，确保每次请求都有有效的验证
+2. **复用 authorization**：账号登录后保存 authorization，后续请求复用
+3. **失败重试**：POW 验证失败时自动重新获取并重试
+
+### 相关文件
+
+- `src/pow_wasm.js` - POW 计算逻辑
+- `src/sha3_wasm_bg.*.wasm` - WASM 二进制文件
+
+### WASM 文件获取
+
+**方法一：通过 npm 临时安装**
+```bash
+npm install @ziuchen/deepseek-api
+cp node_modules/@ziuchen/deepseek-api/dist/sha3_wasm_bg.*.wasm src/
+npm uninstall @ziuchen/deepseek-api
+```
+
+**方法二：从 DeepSeek 网站获取**
+1. 打开 https://chat.deepseek.com/
+2. 打开浏览器开发者工具 (F12) -> Network 标签
+3. 刷新页面，搜索 `sha3_wasm` 相关的 wasm 文件
+4. 下载并保存到 `src/` 目录
+
+## 账号状态管理
+
+### 启动时验证
+
+服务启动时会验证所有配置的账号，并保存状态到 `.auth-cache.json`：
+
+```
+配置了 2 个账号，正在验证...
+
+验证账号: user1@qq.com
+账号 user1@qq.com 验证成功!
+
+验证账号: user2@qq.com
+账号 user2@qq.com 验证失败: 密码错误
+
+账号状态:
+  1. user1@qq.com - ✓ 正常
+  2. user2@qq.com - ❌ 失败: 密码错误
+
+共 1/2 个账号可用
+```
+
+### 缓存文件格式
+
+`.auth-cache.json` 保存每个账号的状态：
+
+```json
+[
+  {
+    "email": "user1@qq.com",
+    "authorization": "xxx",
+    "device_id": "xxx",
+    "timestamp": 1234567890,
+    "failed": false,
+    "error": null
+  },
+  {
+    "email": "user2@qq.com",
+    "authorization": null,
+    "device_id": null,
+    "timestamp": 1234567890,
+    "failed": true,
+    "error": "密码错误"
+  }
+]
+```
+
+### 账号选择策略
+
+- 随机选择账号时自动排除失败的账号
+- 登录失败时自动尝试其他可用账号
+- 所有账号都失败时返回认证错误
 
 ## License
 
