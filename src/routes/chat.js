@@ -15,6 +15,7 @@ const {
   parseToolCallsFromResponse 
 } = require('../utils/tool-calls');
 const {
+  AppError,
   ValidationError,
   AuthorizationError,
   AuthenticationError,
@@ -386,7 +387,7 @@ function handleRequestError(res, error) {
   let errorCode = 'server_error';
   let errorType = 'server_error';
 
-  if (error instanceof PowValidationError) {
+  if (error instanceof AppError) {
     errorMessage = error.message;
     errorType = error.type;
     errorCode = error.code;

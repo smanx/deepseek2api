@@ -144,7 +144,8 @@ function isPowError(rawData) {
 }
 
 function isApiError(rawData) {
-  return rawData && rawData.includes('error');
+  if (!rawData) return false;
+  return rawData.includes('"type":"error"') || rawData.includes('"error":{');
 }
 
 function isEmptyContent(content) {

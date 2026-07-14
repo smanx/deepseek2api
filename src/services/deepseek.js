@@ -3,6 +3,7 @@
 const { logger } = require('../utils/logger');
 const { CONFIG, getDeepSeekHeaders, CHAT_FORMAT, OUTPUT_INTEGRITY_GUARD } = require('../config');
 const { maskEmail } = require('./auth');
+const { ServerError } = require('../utils/errors');
 const { 
   isToolCallEnabled, 
   getToolCallMode, 
@@ -104,7 +105,9 @@ class DeepSeekService {
         try {
           const data = JSON.parse(dataStr);
           this.handleOpObjForContent(data);
-        } catch (e) {}
+        } catch (e) {
+          logger.debug(`SSE JSON 解析失败: ${dataStr.slice(0, 200)}`);
+        }
       }
     }
   }
@@ -249,6 +252,15 @@ class DeepSeekService {
     });
     
     clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      const errorBody = await response.text();
+      logger.error(`DeepSeek API HTTP ${response.status}: ${errorBody}`);
+      throw new ServerError(
+        `DeepSeek API 返回错误 (${response.status}): ${errorBody.slice(0, 500)}`,
+        'deepseek_api_error'
+      );
+    }
 
     this.resetState();
     const startTime = Date.now();
