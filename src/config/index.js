@@ -33,7 +33,7 @@ const CONFIG = {
     defaultTopP: 1.0,
     defaultPresencePenalty: 0,
     defaultFrequencyPenalty: 0,
-    requestTimeout: 120000,
+    requestTimeout: 300000,
     sessionCreateTimeout: 30000,
     accountsFetchTimeout: 10000
   },
