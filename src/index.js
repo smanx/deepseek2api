@@ -26,8 +26,8 @@ async function startServer() {
   logger.info('可用模型:', getAvailableModels());
   
   await authService.loadAccounts();
-  authService.loadAuthCache();
-  authService.cleanupStaleCache();
+  await authService.loadAuthCache();
+  await authService.cleanupStaleCache();
 
   try {
     await loadPowWasm();

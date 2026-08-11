@@ -1,9 +1,9 @@
 'use strict';
 
-const fs = require('fs');
 const crypto = require('crypto');
 const { logger } = require('../utils/logger');
 const { CONFIG, getDeepSeekHeaders } = require('../config');
+const cacheStore = require('./cache-store');
 
 class AuthService {
   constructor() {
@@ -64,36 +64,26 @@ class AuthService {
     return this.accounts.length > 0;
   }
   
-  loadAuthCache() {
-    try {
-      if (fs.existsSync(CONFIG.cache.authFile)) {
-        this.authCache = JSON.parse(fs.readFileSync(CONFIG.cache.authFile, 'utf8'));
-        if (!Array.isArray(this.authCache)) {
-          this.authCache = [];
-        }
-      }
-    } catch (e) {
-      this.authCache = [];
-    }
+  async loadAuthCache() {
+    this.authCache = await cacheStore.loadCache();
   }
   
-  saveAuthCache() {
-    if (process.env.VERCEL) return;
-    fs.writeFileSync(CONFIG.cache.authFile, JSON.stringify(this.authCache, null, 2));
+  async saveAuthCache() {
+    await cacheStore.saveCache(this.authCache);
   }
   
   getAuthByEmail(email) {
     return this.authCache.find(a => a.email === email);
   }
   
-  updateAuthCache(authData) {
+  async updateAuthCache(authData) {
     const index = this.authCache.findIndex(a => a.email === authData.email);
     if (index >= 0) {
       this.authCache[index] = { ...this.authCache[index], ...authData };
     } else {
       this.authCache.push(authData);
     }
-    this.saveAuthCache();
+    await this.saveAuthCache();
   }
   
   getAccounts() {
@@ -342,7 +332,7 @@ class AuthService {
         isBanned: false,
         mute_until: null
       };
-      this.updateAuthCache(authData);
+      await this.updateAuthCache(authData);
       logger.info(`账号 ${maskEmail(account.email)} 登录成功!`);
       return { authData, error: null };
     } else {
@@ -357,7 +347,7 @@ class AuthService {
         isBanned: result.isBanned || false,
         mute_until: result.mute_until || null
       };
-      this.updateAuthCache(authData);
+      await this.updateAuthCache(authData);
       logger.warn(`账号 ${maskEmail(account.email)} 登录失败: ${result.error}`);
       
       const otherAvailable = this.getAvailableAccounts();
@@ -440,7 +430,7 @@ class AuthService {
                   isBanned: false,
                   mute_until: null
                 };
-                this.updateAuthCache(authData);
+                await this.updateAuthCache(authData);
                 logger.info(`账号 ${maskEmail(acc.email)} 已成功解封并重新登录！`);
               } else {
                 logger.warn(`账号 ${maskEmail(acc.email)} 尝试重新登录失败: ${result.error}`);
@@ -448,7 +438,7 @@ class AuthService {
                   ...cached,
                   timestamp: Date.now()
                 };
-                this.updateAuthCache(authData);
+                await this.updateAuthCache(authData);
               }
             } else {
               const remaining = Math.ceil((muteUntilMs - now) / 1000 / 60 / 60);
@@ -477,7 +467,7 @@ class AuthService {
             isBanned: false,
             mute_until: null
           };
-          this.updateAuthCache(authData);
+          await this.updateAuthCache(authData);
           logger.info(`账号 ${maskEmail(acc.email)} 已成功重新登录！`);
         } else {
           logger.warn(`账号 ${maskEmail(acc.email)} 尝试重新登录失败: ${result.error}`);
@@ -489,7 +479,7 @@ class AuthService {
             isBanned: result.isBanned || false,
             mute_until: result.mute_until || null
           };
-          this.updateAuthCache(authData);
+          await this.updateAuthCache(authData);
         }
       } else if (cached?.authorization && !cached?.failed) {
         logger.debug(`检查正常账号 ${maskEmail(acc.email)} 状态...`);
@@ -504,7 +494,7 @@ class AuthService {
             isBanned: true,
             mute_until: bannedCheck.muteUntil
           };
-          this.updateAuthCache(authData);
+          await this.updateAuthCache(authData);
           logger.warn(`检测到账号 ${maskEmail(acc.email)} 新被封禁！`);
         }
       }
@@ -513,7 +503,7 @@ class AuthService {
     logger.info('账号检查完成');
   }
   
-  cleanupStaleCache() {
+  async cleanupStaleCache() {
     const configuredEmails = new Set(this.accounts.map(a => a.email));
     const originalCacheSize = this.authCache.length;
     this.authCache = this.authCache.filter(cached => {
@@ -525,15 +515,15 @@ class AuthService {
     });
     
     if (this.authCache.length < originalCacheSize) {
-      this.saveAuthCache();
+      await this.saveAuthCache();
       logger.info(`清理了 ${originalCacheSize - this.authCache.length} 个不存在的账号缓存`);
     }
   }
   
   async initialize() {
     await this.loadAccounts();
-    this.loadAuthCache();
-    this.cleanupStaleCache();
+    await this.loadAuthCache();
+    await this.cleanupStaleCache();
     
     if (this.accounts.length === 0) {
       logger.warn('未配置账号，请设置环境变量 DEEPSEEK_ACCOUNTS');
@@ -562,7 +552,7 @@ class AuthService {
             isBanned: false,
             mute_until: null
           };
-          this.updateAuthCache(authData);
+          await this.updateAuthCache(authData);
           logger.info(`账号 ${maskEmail(acc.email)} 验证成功!`);
         } else {
           const authData = {
@@ -576,7 +566,7 @@ class AuthService {
             isBanned: result.isBanned || false,
             mute_until: result.mute_until || null
           };
-          this.updateAuthCache(authData);
+          await this.updateAuthCache(authData);
           logger.warn(`账号 ${maskEmail(acc.email)} 验证失败: ${result.error}`);
         }
       } else if (cached?.authorization && !cached?.isBanned) {
@@ -596,7 +586,7 @@ class AuthService {
             isBanned: false,
             mute_until: null
           };
-          this.updateAuthCache(authData);
+          await this.updateAuthCache(authData);
           logger.info(`账号 ${maskEmail(acc.email)} 已解封，标记为正常`);
         } else {
           logger.warn(`账号 ${maskEmail(acc.email)} 仍然被封禁`);

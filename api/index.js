@@ -29,10 +29,8 @@ async function initialize() {
 
   await authService.loadAccounts();
 
-  if (!process.env.VERCEL) {
-    authService.loadAuthCache();
-    authService.cleanupStaleCache();
-  }
+  await authService.loadAuthCache();
+  await authService.cleanupStaleCache();
 
   try {
     await loadPowWasm();
