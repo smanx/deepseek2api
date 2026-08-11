@@ -78,6 +78,7 @@ class AuthService {
   }
   
   saveAuthCache() {
+    if (process.env.VERCEL) return;
     fs.writeFileSync(CONFIG.cache.authFile, JSON.stringify(this.authCache, null, 2));
   }
   

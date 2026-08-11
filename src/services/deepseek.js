@@ -20,15 +20,9 @@ const {
 
 class DeepSeekService {
   constructor() {
-    this.activeType = null;
-    this.reasoningContent = '';
-    this.responseContent = '';
   }
   
   resetState() {
-    this.activeType = null;
-    this.reasoningContent = '';
-    this.responseContent = '';
   }
   
   messagesPrepare(messages) {
@@ -94,7 +88,7 @@ class DeepSeekService {
     return parts.join('').trim().replace(/!\[(.*?)\]\((.*?)\)/g, '[$1]($2)');
   }
   
-  extractContentFromSSE(sseData) {
+  extractContentFromSSE(sseData, state) {
     const lines = sseData.split('\n');
 
     for (const line of lines) {
@@ -104,7 +98,7 @@ class DeepSeekService {
 
         try {
           const data = JSON.parse(dataStr);
-          this.handleOpObjForContent(data);
+          this.handleOpObjForContent(data, state);
         } catch (e) {
           logger.debug(`SSE JSON 解析失败: ${dataStr.slice(0, 200)}`);
         }
@@ -112,14 +106,14 @@ class DeepSeekService {
     }
   }
   
-  handleOpObjForContent(obj) {
+  handleOpObjForContent(obj, state) {
     if (!obj || typeof obj !== "object") return;
     
     if (obj.v && typeof obj.v === "string" && !obj.p) {
-      if (this.activeType === 'THINK') {
-        this.reasoningContent += obj.v;
-      } else if (this.activeType === 'RESPONSE') {
-        this.responseContent += obj.v;
+      if (state.activeType === 'THINK') {
+        state.reasoningContent += obj.v;
+      } else if (state.activeType === 'RESPONSE') {
+        state.responseContent += obj.v;
       }
       return;
     }
@@ -129,12 +123,12 @@ class DeepSeekService {
       if (resp && Array.isArray(resp.fragments)) {
         for (const frag of resp.fragments) {
           const fragType = frag?.type;
-          if (fragType) this.activeType = fragType;
+          if (fragType) state.activeType = fragType;
           if (typeof frag?.content === "string") {
             if (fragType === 'THINK') {
-              this.reasoningContent += frag.content;
+              state.reasoningContent += frag.content;
             } else {
-              this.responseContent += frag.content;
+              state.responseContent += frag.content;
             }
           }
         }
@@ -148,7 +142,7 @@ class DeepSeekService {
     
     if (p === "response" && o === "BATCH" && Array.isArray(v)) {
       for (const item of v) {
-        this.handleOpObjForContent(item);
+        this.handleOpObjForContent(item, state);
       }
       return;
     }
@@ -156,12 +150,12 @@ class DeepSeekService {
     if ((p === "fragments" || p === "response/fragments") && o === "APPEND" && Array.isArray(v)) {
       for (const frag of v) {
         const fragType = frag?.type;
-        if (fragType) this.activeType = fragType;
+        if (fragType) state.activeType = fragType;
         if (typeof frag?.content === "string") {
           if (fragType === 'THINK') {
-            this.reasoningContent += frag.content;
+            state.reasoningContent += frag.content;
           } else {
-            this.responseContent += frag.content;
+            state.responseContent += frag.content;
           }
         }
       }
@@ -169,23 +163,23 @@ class DeepSeekService {
     }
     
     if (p === "response/fragments/-1/content" && typeof v === "string") {
-      if (!this.activeType) this.activeType = "RESPONSE";
-      if (this.activeType === 'THINK') {
-        this.reasoningContent += v;
+      if (!state.activeType) state.activeType = "RESPONSE";
+      if (state.activeType === 'THINK') {
+        state.reasoningContent += v;
       } else {
-        this.responseContent += v;
+        state.responseContent += v;
       }
       return;
     }
   }
   
-  parseStreamTokens(obj) {
+  parseStreamTokens(obj, state) {
     const tokens = [];
     if (!obj || typeof obj !== "object") return tokens;
     
     if (obj.v && typeof obj.v === "string" && !obj.p) {
-      if (this.activeType) {
-        tokens.push({ content: obj.v, type: this.activeType });
+      if (state.activeType) {
+        tokens.push({ content: obj.v, type: state.activeType });
       }
       return tokens;
     }
@@ -195,9 +189,9 @@ class DeepSeekService {
       if (resp && Array.isArray(resp.fragments)) {
         for (const frag of resp.fragments) {
           const fragType = frag?.type;
-          if (fragType) this.activeType = fragType;
+          if (fragType) state.activeType = fragType;
           if (typeof frag?.content === "string") {
-            tokens.push({ content: frag.content, type: fragType || this.activeType });
+            tokens.push({ content: frag.content, type: fragType || state.activeType });
           }
         }
       }
@@ -210,7 +204,7 @@ class DeepSeekService {
     
     if (p === "response" && o === "BATCH" && Array.isArray(v)) {
       for (const item of v) {
-        tokens.push(...this.parseStreamTokens(item));
+        tokens.push(...this.parseStreamTokens(item, state));
       }
       return tokens;
     }
@@ -218,17 +212,17 @@ class DeepSeekService {
     if ((p === "fragments" || p === "response/fragments") && o === "APPEND" && Array.isArray(v)) {
       for (const frag of v) {
         const fragType = frag?.type;
-        if (fragType) this.activeType = fragType;
+        if (fragType) state.activeType = fragType;
         if (typeof frag?.content === "string") {
-          tokens.push({ content: frag.content, type: fragType || this.activeType });
+          tokens.push({ content: frag.content, type: fragType || state.activeType });
         }
       }
       return tokens;
     }
     
     if (p === "response/fragments/-1/content" && typeof v === "string") {
-      if (!this.activeType) this.activeType = "RESPONSE";
-      tokens.push({ content: v, type: this.activeType });
+      if (!state.activeType) state.activeType = "RESPONSE";
+      tokens.push({ content: v, type: state.activeType });
       return tokens;
     }
     
@@ -262,7 +256,7 @@ class DeepSeekService {
       );
     }
 
-    this.resetState();
+    const state = { activeType: null, reasoningContent: '', responseContent: '' };
     const startTime = Date.now();
     let rawData = '';
 
@@ -277,15 +271,15 @@ class DeepSeekService {
         const chunkStr = decoder.decode(value, { stream: true });
         rawData += chunkStr;
         
-        this.extractContentFromSSE(chunkStr);
+        this.extractContentFromSSE(chunkStr, state);
       }
     } catch (error) {
       logger.error('Stream reading error:', error.message);
     }
 
     return { 
-      reasoningContent: this.reasoningContent, 
-      responseContent: this.responseContent, 
+      reasoningContent: state.reasoningContent, 
+      responseContent: state.responseContent, 
       startTime, 
       rawData 
     };
@@ -309,7 +303,7 @@ class DeepSeekService {
     
     clearTimeout(timeoutId);
 
-    this.resetState();
+    const streamState = { activeType: null };
     const startTime = Date.now();
     let firstChunk = true;
     let rawData = '';
@@ -467,8 +461,8 @@ class DeepSeekService {
 
                 try {
                   const data = JSON.parse(dataStr);
-                  const tokens = self.parseStreamTokens(data);
-                  
+                  const tokens = self.parseStreamTokens(data, streamState);
+                   
                   for (const token of tokens) {
                     if (token.content && token.content.trim() !== '') {
                       hasContent = true;
@@ -550,7 +544,7 @@ class DeepSeekService {
     
     clearTimeout(timeoutId);
 
-    this.resetState();
+    const streamState = { activeType: null };
     const startTime = Date.now();
     const messageID = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     let rawData = '';
@@ -788,8 +782,8 @@ class DeepSeekService {
 
                 try {
                   const data = JSON.parse(dataStr);
-                  const tokens = self.parseStreamTokens(data);
-                  
+                  const tokens = self.parseStreamTokens(data, streamState);
+                   
                   for (const token of tokens) {
                     if (token.content && token.content.trim() !== '') {
                       hasContent = true;
