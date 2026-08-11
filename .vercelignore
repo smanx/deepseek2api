@@ -1,0 +1,16 @@
+.env
+.auth-cache.json
+*.log
+log.log
+node_modules/
+.git/
+.gitignore
+.trae/
+tasks/
+nodemon.json
+Dockerfile
+.dockerignore
+netlify/
+debug-screenshot.png
+error-screenshot.png
+captured-auth.json
