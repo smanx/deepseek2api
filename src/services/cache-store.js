@@ -9,6 +9,16 @@ function _isKvAvailable() {
   return !!(process.env.KV_REST_API_URL && process.env.KV_REST_API_TOKEN);
 }
 
+function _requireKv() {
+  if (process.env.VERCEL && !_isKvAvailable()) {
+    throw new Error(
+      '[cache-store] Vercel 环境检测到 KV 未配置。' +
+      '请在 Vercel Dashboard 创建并链接 KV Store，' +
+      '确保环境变量 KV_REST_API_URL 和 KV_REST_API_TOKEN 已注入。'
+    );
+  }
+}
+
 async function _getKv() {
   if (!_kv) {
     _kv = require('@vercel/kv');
@@ -17,16 +27,14 @@ async function _getKv() {
 }
 
 async function loadCache() {
+  _requireKv();
+
   if (_isKvAvailable()) {
-    try {
-      const { kv } = await _getKv();
-      const raw = await kv.get(KV_CACHE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : [];
-      }
-    } catch (e) {
-      console.error('[cache-store] KV load failed:', e.message);
+    const { kv } = await _getKv();
+    const raw = await kv.get(KV_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
     }
     return [];
   }
@@ -37,22 +45,21 @@ async function loadCache() {
       const data = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8'));
       return Array.isArray(data) ? data : [];
     }
-  } catch (e) {}
+  } catch (e) {
+    console.error('[cache-store] File load failed:', e.message);
+  }
   return [];
 }
 
 async function saveCache(data) {
+  _requireKv();
+
   if (_isKvAvailable()) {
-    try {
-      const { kv } = await _getKv();
-      await kv.set(KV_CACHE_KEY, JSON.stringify(data));
-    } catch (e) {
-      console.error('[cache-store] KV save failed:', e.message);
-    }
+    const { kv } = await _getKv();
+    await kv.set(KV_CACHE_KEY, JSON.stringify(data));
     return;
   }
 
-  if (process.env.VERCEL) return;
   try {
     const fs = require('fs');
     fs.writeFileSync(AUTH_FILE, JSON.stringify(data, null, 2));
