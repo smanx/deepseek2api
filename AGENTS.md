@@ -727,6 +727,60 @@ X-Account-Id: 497704568@qq.com
 
 ---
 
+## Vercel 部署
+
+### 前置要求
+
+部署到 Vercel 前需要**创建 KV Store** 用于持久化账号认证缓存：
+
+1. 进入 [Vercel Dashboard](https://vercel.com/dashboard)
+2. 选择项目 → **Storage** → **Create Database** → 选择 **KV**
+3. 创建后 Vercel 自动将 `KV_URL` 环境变量注入项目
+
+> KV Store 是**必选项**。缺少 KV 时所有请求将返回：
+> `"[cache-store] Vercel 环境检测到 KV 未配置。请在 Vercel Dashboard 创建并链接 KV Store"`
+
+### 缓存存储机制
+
+`src/services/cache-store.js` 根据运行环境自动切换：
+
+| 环境 | 条件 | 读写目标 |
+|------|------|----------|
+| Vercel + KV | `KV_URL` 存在 | Vercel KV（Redis 协议，跨实例持久化） |
+| 本地 / Docker | `KV_URL` 不存在 | `.auth-cache.json` 文件 |
+
+使用 `@vercel/kv` SDK，通过 `KV_URL` 自动连接，无需额外配置。
+
+### 与本地运行的区别
+
+| 行为 | 本地 | Vercel |
+|------|------|--------|
+| 缓存加载 | 启动时从 `.auth-cache.json` 读取 | 启动时从 KV 读取 |
+| 账号初始化 | 启动时批量登录所有账号 | 延迟登录（首次请求按需触发） |
+| 缓存存储 | 写入 `.auth-cache.json` | 写入 KV |
+| 文件系统 | 可读写 | 只读（除 `/tmp`） |
+
+### 环境变量
+
+Vercel 项目中需要手动配置以下环境变量：
+
+```
+DEEPSEEK_ACCOUNTS=[{"email":"your_email","password":"your_password"}]
+```
+
+可选配置：
+
+```
+API_KEYS=["sk-key1","sk-key2"]
+LOG_LEVEL=INFO
+TOOL_CALL_MODE=0
+DEEPSEEK_MODEL_MAPPING=...
+```
+
+> `KV_URL` 由 Vercel 自动注入，无需手动设置。
+
+---
+
 ## WASM 文件说明
 
 ### 文件用途

@@ -10,6 +10,7 @@ class AuthService {
     this.accounts = [];
     this.authCache = [];
     this.powWasm = null;
+    this.loginLocks = new Map();
   }
   
   setPowWasm(powWasmModule) {
@@ -316,6 +317,24 @@ class AuthService {
   }
   
   async loginAndCache(account) {
+    const key = account.email;
+
+    if (this.loginLocks.has(key)) {
+      logger.info(`账号 ${maskEmail(key)} 登录进行中，复用进行中的登录请求`);
+      return await this.loginLocks.get(key);
+    }
+
+    const loginPromise = this._executeLogin(account);
+    this.loginLocks.set(key, loginPromise);
+
+    try {
+      return await loginPromise;
+    } finally {
+      this.loginLocks.delete(key);
+    }
+  }
+
+  async _executeLogin(account) {
     logger.info(`使用账号: ${maskEmail(account.email)}`);
 
     const result = await this.login(account.email, account.password);

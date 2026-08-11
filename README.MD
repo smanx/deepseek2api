@@ -127,7 +127,55 @@ services:
 docker-compose up -d
 ```
 
-## API 端点
+## Vercel 部署
+
+### 前置要求
+
+Vercel 部署**必须创建 KV Store** 用于持久化账号认证缓存（Serverless 函数无状态，文件系统只读）。
+
+#### 1. 创建 KV Store
+
+进入 [Vercel Dashboard](https://vercel.com/dashboard) → 选择项目 → **Storage** → **Create Database** → 选择 **KV**。
+
+创建后 Vercel 自动将 `KV_URL` 注入项目环境变量，无需手动配置。
+
+> 缺少 KV Store 时所有请求将返回错误提示。
+
+#### 2. 配置环境变量
+
+在 Vercel 项目 **Settings → Environment Variables** 中配置：
+
+| 变量名 | 说明 | 必填 |
+|--------|------|------|
+| `DEEPSEEK_ACCOUNTS` | 账号列表 | 是 |
+| `API_KEYS` | API Key 列表 | 否 |
+| `LOG_LEVEL` | 日志等级 | 否（默认 INFO） |
+| `TOOL_CALL_MODE` | 工具调用模式 | 否（默认关闭） |
+| `DEEPSEEK_MODEL_MAPPING` | 模型映射 | 否 |
+
+#### 3. 与本地/Docker 的区别
+
+| 行为 | 本地/Docker | Vercel |
+|------|------------|--------|
+| 缓存存储 | `.auth-cache.json` 文件 | Vercel KV（跨实例持久化） |
+| 账号初始化 | 启动时批量登录所有账号 | 首次请求时延迟登录 |
+| 文件系统 | 可读写 | 只读（仅 `/tmp` 可写） |
+| 定时任务 | 每小时检查账号解封 | 无（Serverless 按需执行） |
+
+### 部署方式
+
+**方式一：Vercel CLI**
+
+```bash
+npm install -g vercel
+vercel
+```
+
+**方式二：Vercel Dashboard**
+
+直接在 [vercel.com](https://vercel.com) 导入 Git 仓库即可，`vercel.json` 已包含配置。
+
+---
 
 ### OpenAI 兼容 API
 
