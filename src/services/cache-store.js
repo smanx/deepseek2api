@@ -33,7 +33,7 @@ async function loadCache() {
     const { kv } = await _getKv();
     const raw = await kv.get(KV_CACHE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
       return Array.isArray(parsed) ? parsed : [];
     }
     return [];
