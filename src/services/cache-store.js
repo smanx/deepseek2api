@@ -6,7 +6,7 @@ const AUTH_FILE = './.auth-cache.json';
 let _kv = null;
 
 function _isKvAvailable() {
-  return !!(process.env.KV_REST_API_URL && process.env.KV_REST_API_TOKEN);
+  return !!process.env.KV_URL;
 }
 
 function _requireKv() {
@@ -14,7 +14,7 @@ function _requireKv() {
     throw new Error(
       '[cache-store] Vercel 环境检测到 KV 未配置。' +
       '请在 Vercel Dashboard 创建并链接 KV Store，' +
-      '确保环境变量 KV_REST_API_URL 和 KV_REST_API_TOKEN 已注入。'
+      '确保环境变量 KV_URL 已注入。'
     );
   }
 }
