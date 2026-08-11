@@ -38,7 +38,7 @@ async function checkAndUpdateBannedStatus(authData, rawData) {
       authDataToUpdate.failure_type = 'banned';
       authDataToUpdate.isBanned = true;
       authDataToUpdate.mute_until = bannedCheck.muteUntil;
-      authService.updateAuthCache(authDataToUpdate);
+      await authService.updateAuthCache(authDataToUpdate);
     }
     logger.warn(`账号 ${maskEmail(authData.email)} 已被封禁`);
     return true;
