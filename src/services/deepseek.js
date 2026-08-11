@@ -45,7 +45,7 @@ class DeepSeekService {
     );
 
     let fullMessages = processed;
-    if (!hasOutputIntegrityGuard) {
+    if (isToolCallEnabled() && !hasOutputIntegrityGuard) {
       fullMessages = [OUTPUT_INTEGRITY_GUARD, ...processed];
     }
 
