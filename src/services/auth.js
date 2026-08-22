@@ -291,6 +291,12 @@ class AuthService {
       }
     }
 
+    // 部分账号被封场景：存在已到复查时间的封禁账号时先触发一轮恢复（5 分钟防抖），
+    // 避免健康账号长期可用导致封禁账号即使已解封也永不复查
+    if (this.hasDueBannedAccounts()) {
+      await this.maybeAutoRecoverBanned();
+    }
+
     const validCachedAccounts = this.accounts.filter(acc => {
       const cached = this.getAuthByEmail(acc.email);
       const isValid = cached?.authorization && cached.failed !== true && cached.isBanned !== true;
@@ -309,7 +315,7 @@ class AuthService {
 
     let availableAccounts = this.getAvailableAccounts();
     if (availableAccounts.length === 0) {
-      // 无可用账号时尝试立即恢复封禁账号（Vercel Serverless 无定时器，这是主要恢复路径）
+      // 无可用账号时兜底再触发一次（防抖内会直接跳过，Vercel Serverless 无定时器，这是最后恢复路径）
       await this.maybeAutoRecoverBanned();
       availableAccounts = this.getAvailableAccounts();
     }
@@ -433,6 +439,24 @@ class AuthService {
     }
   }
   
+  hasDueBannedAccounts() {
+    const now = Date.now();
+    return this.authCache.some(a => {
+      if (!a.isBanned) {
+        return false;
+      }
+      const nextRetryMs = Number(a.next_unban_retry_at) || 0;
+      if (now < nextRetryMs) {
+        return false;
+      }
+      const muteUntilMs = a.mute_until ? Number(a.mute_until) * 1000 : NaN;
+      if (!isNaN(muteUntilMs) && muteUntilMs > 0 && now < muteUntilMs) {
+        return false;
+      }
+      return true;
+    });
+  }
+
   async maybeAutoRecoverBanned() {
     const hasBanned = this.authCache.some(a => a.isBanned);
     if (!hasBanned) {
@@ -446,7 +470,7 @@ class AuthService {
     }
     this.lastAutoUnbanCheckAt = now;
 
-    logger.info('无可用账号且存在封禁账号，立即触发解封检查...');
+    logger.info('存在待复查的封禁账号，触发解封检查...');
     await this.checkUnbanAccounts();
   }
 
@@ -484,15 +508,45 @@ class AuthService {
 
           if (!canTryNow) continue;
 
-          logger.info(`账号 ${maskEmail(acc.email)} 可能已解封，尝试重新验证...`);
+          logger.info(`账号 ${maskEmail(acc.email)} 可能已解封，开始验证...`);
 
-          const result = await this.login(acc.email, acc.password);
+          let verified = false;
+          let stillBanned = false;
+          let newMuteUntil = null;
+          let checkError = null;
+          let refreshedAuth = null;
 
-          if (result.success) {
+          if (cached.authorization) {
+            // 用缓存令牌直接查询封禁状态即可，无需重新登录
+            const bannedCheck = await this.checkAccountBanned(cached.authorization, acc.email);
+            if (bannedCheck.error) {
+              checkError = bannedCheck.error;
+            } else if (bannedCheck.banned) {
+              stillBanned = true;
+              newMuteUntil = bannedCheck.muteUntil || null;
+            } else {
+              verified = true;
+            }
+          } else {
+            // 无缓存令牌，只能重新登录验证
+            const result = await this.login(acc.email, acc.password);
+            if (result.success) {
+              verified = true;
+              refreshedAuth = { authorization: result.authorization, device_id: result.device_id };
+            } else if (result.isBanned) {
+              // 登录接口返回了最新封禁状态（含新的 mute_until）
+              stillBanned = true;
+              newMuteUntil = result.mute_until || null;
+              refreshedAuth = { authorization: result.authorization || cached.authorization, device_id: result.device_id || cached.device_id };
+            } else {
+              checkError = result.error;
+            }
+          }
+
+          if (verified) {
             const authData = {
-              email: acc.email,
-              authorization: result.authorization,
-              device_id: result.device_id,
+              ...cached,
+              ...(refreshedAuth || {}),
               timestamp: Date.now(),
               failed: false,
               error: null,
@@ -502,37 +556,35 @@ class AuthService {
               next_unban_retry_at: null
             };
             await this.updateAuthCache(authData);
-            logger.info(`账号 ${maskEmail(acc.email)} 已成功解封并重新登录！`);
-          } else if (result.isBanned) {
-            // 登录接口返回了最新封禁状态（含新的 mute_until），写回缓存
-            // 若未返回新的 mute_until，设置重试时间避免每轮都尝试登录
+            logger.info(`账号 ${maskEmail(acc.email)} 已确认解封，恢复可用！`);
+          } else if (stillBanned) {
+            // 写回最新封禁状态；若无 mute_until，设置重试时间避免每轮都验证
             const authData = {
               ...cached,
-              authorization: result.authorization || cached.authorization,
-              device_id: result.device_id || cached.device_id,
+              ...(refreshedAuth || {}),
               timestamp: Date.now(),
               failed: true,
-              error: result.error || '账号已被封禁',
+              error: '账号已被封禁',
               failure_type: 'banned',
               isBanned: true,
-              mute_until: result.mute_until || null,
-              next_unban_retry_at: result.mute_until ? null : Date.now() + CONFIG.unbanCheck.noMuteRetryMs
+              mute_until: newMuteUntil,
+              next_unban_retry_at: newMuteUntil ? null : Date.now() + CONFIG.unbanCheck.noMuteRetryMs
             };
             await this.updateAuthCache(authData);
-            logger.warn(`账号 ${maskEmail(acc.email)} 仍处于封禁状态 (mute_until: ${result.mute_until})`);
+            logger.warn(`账号 ${maskEmail(acc.email)} 仍处于封禁状态 (mute_until: ${newMuteUntil})`);
           } else {
-            // 登录本身失败（密码错误/网络等）：安排下次重试
+            // 验证本身失败（网络错误/令牌失效等）：保持原状并安排下次重试
             const retryDelay = (!isNaN(muteUntilMs) && muteUntilMs > 0)
               ? CONFIG.unbanCheck.intervalMs
               : CONFIG.unbanCheck.noMuteRetryMs;
             const authData = {
               ...cached,
               timestamp: Date.now(),
-              error: result.error,
+              error: checkError,
               next_unban_retry_at: Date.now() + retryDelay
             };
             await this.updateAuthCache(authData);
-            logger.warn(`账号 ${maskEmail(acc.email)} 重新验证失败: ${result.error}，已安排稍后重试`);
+            logger.warn(`账号 ${maskEmail(acc.email)} 解封验证失败 (${checkError})，已安排稍后重试`);
           }
         } else if (cached?.failed && cached?.error === 'TOO_MANY_REQUESTS') {
           logger.info(`账号 ${maskEmail(acc.email)} 之前请求过多，尝试重新登录...`);
