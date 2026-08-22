@@ -73,19 +73,7 @@ async function startServer() {
     logger.info(`Anthropic Messages: http://localhost:${CONFIG.port}/v1/messages`);
     logger.info(`Anthropic Models: http://localhost:${CONFIG.port}/anthropic/v1/models`);
     logger.info(`Health: http://localhost:${CONFIG.port}/health`);
-    
-    startUnbanCheckTimer();
   });
-}
-
-function startUnbanCheckTimer() {
-  authService.checkUnbanAccounts();
-  
-  setInterval(() => {
-    authService.checkUnbanAccounts();
-  }, CONFIG.unbanCheck.intervalMs);
-  
-  logger.info('定时任务已启动：每小时检查一次账号解封状态');
 }
 
 startServer().catch(err => {

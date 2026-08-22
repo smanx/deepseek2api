@@ -39,7 +39,9 @@ const CONFIG = {
   },
   
   unbanCheck: {
-    intervalMs: 60 * 60 * 1000
+    intervalMs: Math.max(1, parseInt(process.env.UNBAN_CHECK_INTERVAL_MINUTES, 10) || 60) * 60 * 1000,
+    noMuteRetryMs: Math.max(1, parseInt(process.env.UNBAN_RETRY_NO_MUTE_HOURS, 10) || 24) * 60 * 60 * 1000,
+    autoRetryMs: 5 * 60 * 1000
   }
 };
 
