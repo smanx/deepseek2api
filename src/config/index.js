@@ -318,15 +318,23 @@ function validateModel(model) {
 
 function getDeepSeekHeaders(authorization, extraHeaders = {}) {
   const baseHeaders = {
-    'Host': 'chat.deepseek.com',
-    'User-Agent': 'DeepSeek/1.0.13 Android/35',
-    'Accept': 'application/json',
-    'Accept-Encoding': 'gzip',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    'Accept-Encoding': 'gzip, deflate, br',
     'Content-Type': 'application/json',
-    'x-client-platform': 'android',
-    'x-client-version': '2.0.13',
+    'sec-ch-ua': '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+    'sec-fetch-dest': 'empty',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-site': 'same-origin',
+    'x-app-version': '2.0.0',
     'x-client-locale': 'zh_CN',
-    'accept-charset': 'UTF-8'
+    'x-client-platform': 'web',
+    'x-client-version': '2.0.0',
+    'x-client-timezone-offset': '28800',
+    'Referer': 'https://chat.deepseek.com/'
   };
   
   if (authorization) {
@@ -334,6 +342,20 @@ function getDeepSeekHeaders(authorization, extraHeaders = {}) {
   }
   
   return { ...baseHeaders, ...extraHeaders };
+}
+
+// 真实 web 客户端 /api/v0/users/login 只带这些精简 header（抓包确认），
+// 多余的头（UA、sec-ch-*、Referer、x-app-version 等）反而会触发 RISK_DEVICE_DETECTED
+function getDeepSeekLoginHeaders() {
+  return {
+    'x-client-bundle-id': 'com.deepseek.chat',
+    'x-client-platform': 'web',
+    'x-client-version': '2.4.0',
+    'x-client-locale': 'zh_CN',
+    'x-client-timezone-offset': '28800',
+    'content-type': 'application/json',
+    'accept': '*/*'
+  };
 }
 
 module.exports = {
@@ -352,5 +374,6 @@ module.exports = {
   parseModelWithSuffix,
   getDeepSeekModelId,
   validateModel,
-  getDeepSeekHeaders
+  getDeepSeekHeaders,
+  getDeepSeekLoginHeaders
 };

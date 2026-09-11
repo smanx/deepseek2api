@@ -2,8 +2,13 @@
 
 const crypto = require('crypto');
 const { logger } = require('../utils/logger');
-const { CONFIG, getDeepSeekHeaders } = require('../config');
+const { CONFIG, getDeepSeekHeaders, getDeepSeekLoginHeaders } = require('../config');
 const cacheStore = require('./cache-store');
+
+// 登录频率闸门：与测试脚本一致，避免对同一 IP 突发连环登录（启动批量 + 请求重试）
+// 形成"自动化撞库"特征而触发 DeepSeek 设备风控（RISK_DEVICE_DETECTED）。
+// 可通过环境变量 LOGIN_MIN_INTERVAL_MS 覆盖，默认 5000ms。
+const LOGIN_MIN_INTERVAL_MS = Number(process.env.LOGIN_MIN_INTERVAL_MS) || 5000;
 
 class AuthService {
   constructor() {
@@ -62,8 +67,55 @@ class AuthService {
       password: acc.password || acc.email
     }));
 
-    logger.info(`加载了 ${this.accounts.length} 个账号`);
+    // 兼容 Token 注入：支持 DEEPSEEK_TOKENS 环境变量，用浏览器 userToken 直接作为
+    // authorization，免去密码登录。与现有账号配置完全兼容，可单独使用或与账号叠加。
+    const tokenAccounts = this.parseTokenAccounts();
+    for (const tac of tokenAccounts) {
+      const exist = this.accounts.find(a => a.email === tac.email);
+      if (exist) {
+        // 同名账号已存在：补齐 token，标记为 Token 注入账号
+        exist.token = tac.token;
+        exist.isTokenAccount = true;
+      } else {
+        this.accounts.push({ email: tac.email, token: tac.token, isTokenAccount: true });
+      }
+    }
+
+    logger.info(`加载了 ${this.accounts.length} 个账号（含 Token 注入 ${tokenAccounts.length} 个）`);
     return this.accounts.length > 0;
+  }
+
+  // 解析 DEEPSEEK_TOKENS：JSON 数组 [{"email":"..","token":".."}] 或以逗号分隔的 email|token 列表
+  parseTokenAccounts() {
+    const str = process.env.DEEPSEEK_TOKENS;
+    if (!str) return [];
+    let list = [];
+    try {
+      const parsed = JSON.parse(str);
+      list = Array.isArray(parsed) ? parsed : [parsed];
+    } catch (e) {
+      // 逗号或换行符分隔的 email|token 列表，与 DEEPSEEK_ACCOUNTS 的解析方式一致
+      list = str.split(/[,\n]/);
+    }
+    const out = [];
+    list.forEach(item => {
+      let email = null, token = null;
+      if (typeof item === 'string') {
+        const [em, tk] = item.split('|');
+        email = em?.trim();
+        token = tk?.trim() || em?.trim();
+      } else if (item && typeof item === 'object') {
+        email = item.email?.trim();
+        token = (item.token || item.userToken || item.authorization || '').trim();
+      }
+      if (!token) return;
+      // token 去掉可能的 "Bearer " 前缀，缓存里统一存裸 token
+      token = token.replace(/^Bearer\s+/i, '');
+      if (!email) email = `token-${out.length}@injected`;
+      out.push({ email, token });
+    });
+    logger.info(`解析到 ${out.length} 个 Token 注入账号`);
+    return out;
   }
   
   async loadAuthCache() {
@@ -119,9 +171,12 @@ class AuthService {
   }
   
   generateDeviceId() {
+    // 与真实 web 客户端一致：浏览器登录 body 中的 device_id 是 ~87 位 base64 + '=='（实抓确认，
+    // 形如 BXjn/OM/80xFJ986UhLvcIFRW/NeljbP46xYb9topf8xRFO1oThFaQWp80ZHnVXu9LwTOIhueJARq9VT0PzC2tg==）。
+    // 注意不是 UUID；之前改成 UUID 是错误方向，已纠正回来。
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
     let result = '';
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < 87; i++) {
       result += chars.charAt(Math.floor(Math.random() * chars.length));
     }
     return result + '==';
@@ -158,20 +213,33 @@ class AuthService {
   
   async login(email, password) {
     try {
-      const deviceId = this.generateDeviceId();
+      // 登录频率闸门：两次登录尝试之间至少间隔 LOGIN_MIN_INTERVAL_MS，
+      // 把启动批量/请求重试的连环登录打散为与测试脚本一致的"单发探测"，降低设备风控命中
+      const now = Date.now();
+      const waitMs = LOGIN_MIN_INTERVAL_MS - (now - (this._lastLoginAttemptAt || 0));
+      if (waitMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+      }
+      this._lastLoginAttemptAt = Date.now();
+
+      // 复用该账号已保存的 device_id（浏览器登录用的正是稳定持久化的设备身份），
+      // 首次登录随机生成并由调用方存回缓存；后续登录复用，避免"每次换新设备"被判为陌生设备
+      const cached = this.getAuthByEmail(email);
+      const deviceId = cached?.device_id || this.generateDeviceId();
 
       logger.info(`正在登录 ${maskEmail(email)}...`);
 
       const response = await fetch(CONFIG.deepseek.loginUrl, {
         method: 'POST',
-        headers: getDeepSeekHeaders(),
+        // 使用与真实 web 登录完全一致的精简 header，避免触发风控
+        headers: getDeepSeekLoginHeaders(),
         body: JSON.stringify({
           email: email,
           mobile: '',
           password: password,
           area_code: '',
           device_id: deviceId,
-          os: 'android'
+          os: 'web'
         })
       });
 
@@ -210,6 +278,7 @@ class AuthService {
       return {
         success: false,
         email: email,
+        device_id: deviceId,
         error: errorMsg,
         isBanned: false,
         mute_until: null
@@ -220,6 +289,7 @@ class AuthService {
       return {
         success: false,
         email: email,
+        device_id: deviceId,
         error: errorMsg,
         isBanned: false,
         mute_until: null
@@ -354,6 +424,15 @@ class AuthService {
   }
 
   async _executeLogin(account) {
+    // Token 注入账号：不走密码登录，直接按注入的 token 校验并返回
+    if (account.isTokenAccount) {
+      if (!account.token) {
+        logger.warn(`Token 账号 ${maskEmail(account.email)} 缺少 token`);
+        return { authData: null, error: `Token 账号 ${account.email} 缺少 token` };
+      }
+      return await this._processTokenAccount(account);
+    }
+
     logger.info(`使用账号: ${maskEmail(account.email)}`);
 
     const result = await this.login(account.email, account.password);
@@ -399,6 +478,101 @@ class AuthService {
         error: `账号 ${account.email} 登录失败: ${result.error}` 
       };
     }
+  }
+
+  // 处理 Token 注入账号：有 token 即为已登录，仅校验封禁/失效状态并写回缓存。
+  // 失效（HTTP 401/403 或业务 code!=0，如 40003 invalid token）标记 failure_type=token_invalid，
+  // 封禁标记 isBanned，均会从可用队列剔除；下次调用该账号时会重新校验。
+  async _processTokenAccount(account) {
+    const token = account.token;
+    const email = account.email;
+
+    let muted = false;
+    let muteUntil = null;
+    let invalid = false;
+    let errMsg = null;
+
+    try {
+      const response = await fetch(CONFIG.deepseek.userCurrentUrl, {
+        headers: getDeepSeekHeaders(token)
+      });
+      const text = await response.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch (e) { /* ignore */ }
+      const bodyCode = data && typeof data.code !== 'undefined' ? data.code : null;
+
+      if (!response.ok) {
+        invalid = response.status === 401 || response.status === 403;
+        errMsg = `HTTP ${response.status}`;
+      } else if (bodyCode !== null && bodyCode !== 0) {
+        // 业务层错误：token 无效/过期（如 40003 invalid token）
+        invalid = true;
+        errMsg = (data && data.msg) || `业务错误 code=${bodyCode}`;
+      } else {
+        const biz = data?.data?.biz_data;
+        const chat = biz?.chat || {};
+        muted = chat.is_muted === 1;
+        muteUntil = chat.mute_until ? Number(chat.mute_until) || null : null;
+      }
+    } catch (error) {
+      errMsg = error.message; // 网络类错误：不误判为失效
+    }
+
+    if (muted) {
+      const authData = {
+        email,
+        authorization: token,
+        device_id: null,
+        timestamp: Date.now(),
+        failed: true,
+        error: '账号已被封禁',
+        failure_type: 'banned',
+        isBanned: true,
+        mute_until: muteUntil,
+        isTokenAccount: true
+      };
+      await this.updateAuthCache(authData);
+      logger.warn(`Token 账号 ${maskEmail(email)} 已被封禁 (mute_until: ${muteUntil || '-'})`);
+      return { authData, error: '账号已被封禁' };
+    }
+
+    if (invalid || errMsg) {
+      const authData = {
+        email,
+        authorization: token,
+        device_id: null,
+        timestamp: Date.now(),
+        failed: invalid, // 只有明确失效才判失败；网络类错误不误判
+        error: invalid ? (errMsg || 'Token 已失效或无权访问') : errMsg,
+        failure_type: invalid ? 'token_invalid' : 'validation_error',
+        isBanned: false,
+        mute_until: null,
+        isTokenAccount: true
+      };
+      await this.updateAuthCache(authData);
+      if (invalid) {
+        logger.warn(`Token 账号 ${maskEmail(email)} 校验失败: ${errMsg || 'Token 已失效或无权访问'}`);
+      } else {
+        logger.warn(`Token 账号 ${maskEmail(email)} 校验异常: ${errMsg}`);
+      }
+      return { authData, error: authData.error };
+    }
+
+    const authData = {
+      email,
+      authorization: token,
+      device_id: null,
+      timestamp: Date.now(),
+      failed: false,
+      error: null,
+      failure_type: null,
+      isBanned: false,
+      mute_until: null,
+      isTokenAccount: true
+    };
+    await this.updateAuthCache(authData);
+    logger.info(`Token 账号 ${maskEmail(email)} ✓ (已注入，无需密码登录)`);
+    return { authData, error: null };
   }
   
   async createChatSession(authorization, email) {
@@ -675,7 +849,13 @@ class AuthService {
 
     for (const acc of this.accounts) {
       const cached = this.getAuthByEmail(acc.email);
-      
+
+      // Token 注入账号：有 token 即视为已登录，仅校验状态；失效/封禁会被标记并从可用队列剔除
+      if (acc.isTokenAccount) {
+        await this._processTokenAccount(acc);
+        continue;
+      }
+
       if (!cached?.authorization || cached?.failed) {
         logger.info(`验证账号: ${maskEmail(acc.email)}`);
         const result = await this.login(acc.email, acc.password);
