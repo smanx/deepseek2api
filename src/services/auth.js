@@ -997,15 +997,9 @@ function maskEmail(email) {
     return email;
   }
   
-  let localPart = email.substring(0, atIndex);
+  // 本地部分（@ 前）完整显示，便于核对账号/区名
+  const localPart = email.substring(0, atIndex);
   const domainPart = email.substring(atIndex + 1);
-  
-  let maskedLocal;
-  if (localPart.length <= 2) {
-    maskedLocal = localPart.charAt(0) + '***';
-  } else {
-    maskedLocal = localPart.substring(0, 2) + '***';
-  }
   
   let maskedDomain;
   const dotIndex = domainPart.indexOf('.');
@@ -1022,7 +1016,7 @@ function maskEmail(email) {
     }
   }
   
-  return maskedLocal + '@' + maskedDomain;
+  return localPart + '@' + maskedDomain;
 }
 
 const authService = new AuthService();
