@@ -44,8 +44,10 @@ async function initialize() {
     logger.warn('未配置账号，请设置环境变量 DEEPSEEK_ACCOUNTS');
   } else if (!process.env.VERCEL) {
     await authService.initialize();
+  } else {
+    // Vercel 模式：账号延迟登录，但启动时轻量刷新封禁/失效状态，保证 /health 准确
+    await authService.refreshAccountStatuses();
   }
-  // 在 Vercel 模式下，账号会延迟登录（首次请求时由 ensureAuth 触发）
 }
 
 function initMiddleware(req, res, next) {

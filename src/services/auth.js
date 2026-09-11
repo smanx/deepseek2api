@@ -631,6 +631,52 @@ class AuthService {
     });
   }
 
+  // 轻量状态刷新：Vercel 冷启动跳过 initialize()，导致封禁/失效账号的标记从未写回缓存，
+  // /health 误报。此方法只用缓存中的 token 查询 /users/current 封禁状态并写回缓存，
+  // 不做密码登录，保持 Vercel"延迟登录"设计。并行查询以控制冷启动耗时。
+  async refreshAccountStatuses() {
+    const tasks = this.accounts.map(async acc => {
+      try {
+        const cached = this.getAuthByEmail(acc.email);
+        if (!cached?.authorization) return; // 无缓存凭据：Vercel 下由首次请求按需处理
+
+        // Token 注入账号复用完整校验（含失效标记），密码账号只复查封禁状态
+        if (acc.isTokenAccount) {
+          await this._processTokenAccount(acc);
+          return;
+        }
+
+        const bannedCheck = await this.checkAccountBanned(cached.authorization, acc.email);
+        if (bannedCheck.banned) {
+          await this.updateAuthCache({
+            ...cached,
+            failed: true,
+            error: '账号已被封禁',
+            failure_type: 'banned',
+            isBanned: true,
+            mute_until: bannedCheck.muteUntil || null,
+            timestamp: Date.now()
+          });
+          logger.warn(`账号 ${maskEmail(acc.email)} 已被标记为封禁 (mute_until: ${bannedCheck.muteUntil || '-'})`);
+        } else if (bannedCheck.error && /^HTTP 40[13]$/.test(bannedCheck.error)) {
+          // 缓存身份已失效（401/403），避免继续使用
+          await this.updateAuthCache({
+            ...cached,
+            failed: true,
+            error: '缓存身份已失效或无权访问',
+            failure_type: 'token_invalid',
+            isBanned: false,
+            timestamp: Date.now()
+          });
+          logger.warn(`账号 ${maskEmail(acc.email)} 缓存身份已失效`);
+        }
+      } catch (error) {
+        logger.warn(`刷新账号 ${maskEmail(acc.email)} 状态失败: ${error.message}`);
+      }
+    });
+    await Promise.all(tasks);
+  }
+
   async maybeAutoRecoverBanned() {
     const hasBanned = this.authCache.some(a => a.isBanned);
     if (!hasBanned) {
