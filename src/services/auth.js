@@ -391,12 +391,11 @@ class AuthService {
     }
 
     if (availableAccounts.length === 0) {
-      const failedAccounts = this.authCache.filter(a => a.failed);
-      const errorDetails = failedAccounts.map(a => `${maskEmail(a.email)}: ${a.error}`).join('; ');
       logger.warn('所有账号都已失效，请检查账号配置');
+      // 不向客户端暴露账号细节，仅提示整体不可用
       return { 
         authData: null, 
-        error: `所有 DeepSeek 账号都已失效 (${errorDetails})` 
+        error: '所有 DeepSeek 账号都已失效，暂时无法提供服务，请稍后重试' 
       };
     }
     
