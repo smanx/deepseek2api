@@ -60,17 +60,20 @@ function getAccountHealthData(authService, includeDetails, maskEmail) {
   
   const validAuths = authCache.filter(a => a.authorization && !a.failed);
   const failedAuths = authCache.filter(a => a.failed);
-  
+
   const loginFailedAccounts = failedAuths.filter(a => a.failure_type === 'login_failed');
   const bannedAccounts = failedAuths.filter(a => a.isBanned === true);
-  
+  // Token 过期/失效：failed 但非 login_failed 且非 banned（failure_type=token_invalid）
+  const expiredAccounts = failedAuths.filter(a => !a.isBanned && a.failure_type === 'token_invalid');
+
   const result = {
     status: 'ok',
     accounts: {
       total: accounts.length,
       available: validAuths.length,
       login_failed: loginFailedAccounts.length,
-      banned: bannedAccounts.length
+      banned: bannedAccounts.length,
+      expired: expiredAccounts.length
     }
   };
   
@@ -83,6 +86,8 @@ function getAccountHealthData(authService, includeDetails, maskEmail) {
       } else if (cached.failed) {
         if (cached.isBanned) {
           status = 'banned';
+        } else if (cached.failure_type === 'token_invalid') {
+          status = 'expired';
         } else {
           status = 'login_failed';
         }
